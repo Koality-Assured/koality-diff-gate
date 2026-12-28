@@ -54,10 +54,25 @@ def test_strict_json_rejects_duplicate_keys() -> None:
         strict_json_loads('{"a": 1, "a": 2}')
 
 
-def test_strict_json_catches_deep_nesting_recursion_error() -> None:
+def test_strict_json_rejects_deep_nesting() -> None:
     deep = "[" * 2000 + "]" * 2000
-    with pytest.raises(EnvelopeError, match="Invalid strict RFC 8259 JSON"):
+    with pytest.raises(EnvelopeError, match="nesting depth exceeds"):
         strict_json_loads(deep)
+
+
+def test_strict_json_ignores_brackets_inside_strings() -> None:
+    payload = '{"text": "' + "[" * 200 + '", "escaped": "\\"["}'
+    parsed = strict_json_loads(payload)
+    assert len(parsed["text"]) == 200
+
+
+def test_strict_json_catches_recursion_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", _boom)
+    with pytest.raises(EnvelopeError, match="Invalid strict RFC 8259 JSON"):
+        strict_json_loads("{}")
 
 
 def test_validate_rejects_end_line_less_than_start_line() -> None:

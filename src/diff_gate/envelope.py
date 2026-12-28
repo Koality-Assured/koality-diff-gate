@@ -16,6 +16,7 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker
 
 SCHEMA_FILENAME = "findings-envelope-v0.schema.json"
+MAX_JSON_DEPTH = 64
 
 
 class EnvelopeError(ValueError):
@@ -37,14 +38,41 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Reject JSON with nesting deeper than ``max_depth`` before parsing."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise EnvelopeError(
+                    f"Invalid strict RFC 8259 JSON: nesting depth exceeds {max_depth}"
+                )
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
 def strict_json_loads(text: str) -> Any:
     """Parse JSON strictly per RFC 8259.
 
-    Rejects ``NaN``, ``Infinity``, ``-Infinity``, duplicate object keys, and
-    catches excessive nesting (``RecursionError``) as ``EnvelopeError``.
+    Rejects ``NaN``, ``Infinity``, ``-Infinity``, duplicate object keys,
+    excessive nesting depth, and catches ``RecursionError`` as ``EnvelopeError``.
     """
     if not isinstance(text, str):
         raise EnvelopeError("Envelope input must be a string")
+    _check_json_depth(text)
     try:
         return json.loads(
             text,

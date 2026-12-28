@@ -1,0 +1,100 @@
+<div align="center">
+
+![Koality Diff Gate Banner](assets/koality-diff-gate-banner.svg)
+
+# Koality Diff Gate
+
+<p align="center">
+  <img src="assets/koality-diff-gate-logo.svg" alt="Koality Diff Gate Logo" width="128" height="128" />
+</p>
+
+**Deterministic diff-scoped security gate for pull request CI.**
+
+[![CI](https://github.com/Koality-Assured/koality-diff-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/Koality-Assured/koality-diff-gate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python >=3.11](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
+[![Domain: Security](https://img.shields.io/badge/domain-security-blueviolet.svg)](https://github.com/Koality-Assured/koality-diff-gate)
+[![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-yellow.svg)](https://conventionalcommits.org)
+
+</div>
+
+---
+
+## Status: Slice 0 (Foundation)
+
+This repository implements **Slice 0** of `koality-diff-gate`:
+
+- **Unified-diff parser** (`src/diff_gate/diff_parser.py`): parses git-formatted (`diff --git`) and standalone (`---` / `+++`) unified diffs, hunk headers (`@@ -a,b +c,d @@`) with exact line-count checks, coalesced `added_ranges` and `removed_ranges`, add/delete via `/dev/null`, rename and copy detection (`rename from`/`rename to`, `copy from`/`copy to`, `similarity index`), binary file markers, C-quoted paths, and strict path traversal rejection (null bytes, control characters, `..`, UNC/network paths, absolute paths, Windows drive letters, URI schemes).
+- **Envelope v0 reader** (`src/diff_gate/envelope.py`): vendors the frozen `findings-envelope-v0.schema.json` (see [schemas/PROVENANCE.md](schemas/PROVENANCE.md)), parses JSON strictly per RFC 8259 (rejects `NaN`, `Infinity`, `-Infinity`, duplicate object keys, and catches `RecursionError`), validates against JSON Schema Draft 2020-12 with RFC 3339 UTC calendar checks, and verifies `end_line >= start_line` when both are present.
+- **`koality-diff-gate` CLI** (`src/diff_gate/cli.py`): `load` subcommand echoes the parsed diff and validated envelope in canonical deterministic JSON (`sort_keys=True`, `indent=2`, LF line endings, trailing newline).
+- **Offline & deterministic**: pure Python, no LLM calls, no network calls, byte-identical output for identical inputs.
+
+Hunk attribution, severity policy configuration, gate reporting, GitHub Action packaging, multi-language line-mapping edge cases, and v1.0 release are **not implemented yet** — see [Roadmap](#roadmap) below.
+
+## Install
+
+Requires Python 3.11+.
+
+```bash
+git clone https://github.com/Koality-Assured/koality-diff-gate.git
+cd koality-diff-gate
+python -m pip install -e ".[dev]"
+```
+
+## CLI Usage
+
+```bash
+# Load a unified diff and an envelope v0 JSON, echoing canonical JSON to stdout
+koality-diff-gate load --diff tests/fixtures/sample_changes.diff --envelope tests/fixtures/sample_envelope.json
+
+# Write canonical JSON to a file
+koality-diff-gate load --diff changes.diff --envelope findings.json --out loaded.json
+
+# Read diff or envelope from stdin (not both at once)
+cat changes.diff | koality-diff-gate load --diff - --envelope findings.json
+
+# Show version
+koality-diff-gate --version
+```
+
+`python -m diff_gate.cli` accepts the exact same arguments.
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (canonical JSON emitted) |
+| `2` | Config / usage error (bad CLI args, missing file, both `--diff` and `--envelope` set to `-`) |
+| `3` | Malformed or invalid input (bad diff syntax, hunk mismatch, traversal/unsafe path, non-RFC-8259 JSON, excessive nesting, schema violation, `end_line < start_line`) |
+
+## Vendored Envelope v0 Contract
+
+This repository consumes — and does not redefine — the frozen Koality Findings Envelope v0 schema from `Koality-Assured/koality-findings-normalizer@fb3e585`. The vendored copy lives at [`schemas/findings-envelope-v0.schema.json`](schemas/findings-envelope-v0.schema.json) with SHA-256 provenance recorded in [`schemas/PROVENANCE.md`](schemas/PROVENANCE.md).
+
+## Development & Checks
+
+```bash
+ruff format --check
+ruff check
+pytest tests
+```
+
+## Roadmap
+
+| Slice | Scope | Status |
+| --- | --- | --- |
+| Slice 0 | Unified-diff parser, vendored envelope v0 reader/validator, `koality-diff-gate load` CLI, golden & adversarial tests | **Implemented** |
+| Slice 1 | Hunk attribution (`introduced` / `pre-existing` / `outside-diff`) with documented decision table | Planned |
+| Slice 2 | Versioned severity policy config (`policy_version`) and overrides | Planned |
+| Slice 3 | Gate report JSON + `gate` CLI command with exit code `1` for blocking findings | Planned |
+| Slice 4 | GitHub Action (`action.yml`) + published container image | Planned |
+| Slice 5 | Multi-language line-mapping edge cases and moved-code handling | Planned |
+| Slice 6 | Determinism audit, CI reproducibility check, and `v1.0.0` release | Planned |
+
+## Security
+
+See [SECURITY.md](SECURITY.md). All test fixtures in this repository are synthetic and contain no credentials or real PII.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

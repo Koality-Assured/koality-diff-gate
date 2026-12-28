@@ -20,16 +20,17 @@
 
 ---
 
-## Status: Slice 0 (Foundation)
+## Status: Slices 0 & 1 (Foundation & Hunk Attribution)
 
-This repository implements **Slice 0** of `koality-diff-gate`:
+This repository implements **Slices 0 and 1** of `koality-diff-gate`:
 
-- **Unified-diff parser** (`src/diff_gate/diff_parser.py`): parses git-formatted (`diff --git`) and standalone (`---` / `+++`) unified diffs, hunk headers (`@@ -a,b +c,d @@`) with exact line-count checks, coalesced `added_ranges` and `removed_ranges`, add/delete via `/dev/null`, rename and copy detection (`rename from`/`rename to`, `copy from`/`copy to`, `similarity index`), binary file markers, C-quoted paths, and strict path traversal rejection (null bytes, control characters, `..`, UNC/network paths, absolute paths, Windows drive letters, URI schemes).
+- **Unified-diff parser** (`src/diff_gate/diff_parser.py`): parses git-formatted (`diff --git`) and standalone (`---` / `+++`) unified diffs, hunk headers (`@@ -a,b +c,d @@`) with exact line-count checks, coalesced `added_ranges` and `removed_ranges`, add/delete via `/dev/null`, rename and copy detection (`rename from`/`rename to`, `copy from`/`copy to`, `similarity index`, rejecting duplicate rename/copy headers), binary file markers (cross-checked against `diff --git` and rename/copy headers, handling filenames containing `" and "`), C-quoted paths, and strict path traversal rejection (null bytes, control characters, `..`, UNC/network paths, absolute paths, Windows drive letters, URI schemes matching `scheme://`). Top-level POSIX filenames containing colons (e.g. `foo:bar.py`) are supported.
 - **Envelope v0 reader** (`src/diff_gate/envelope.py`): vendors the frozen `findings-envelope-v0.schema.json` (see [schemas/PROVENANCE.md](schemas/PROVENANCE.md)), parses JSON strictly per RFC 8259 (rejects `NaN`, `Infinity`, `-Infinity`, duplicate object keys, unpaired UTF-16 surrogates, nesting deeper than `MAX_JSON_DEPTH = 64`, and catches `RecursionError`), validates against JSON Schema Draft 2020-12 with strict end-of-string matching (no trailing `\n`/`\r`), RFC 3339 UTC calendar checks, and `end_line >= start_line` when both are present.
-- **`koality-diff-gate` CLI** (`src/diff_gate/cli.py`): `load` subcommand echoes the parsed diff and validated envelope in canonical deterministic JSON (`sort_keys=True`, `indent=2`, LF line endings, trailing newline).
+- **Hunk attribution engine** (`src/diff_gate/attribution.py`): maps each finding's post-side line region (`start_line`..`end_line`) onto parsed diff hunks using `added` (default, mirroring reviewdog's `added` filter semantics), `diff_context`, or `file` mode. Classifies every finding as `introduced`, `pre-existing`, or `outside-diff` with a deterministic machine-checkable `reason` code. Fails closed: ambiguous findings (missing line, unsafe path, invalid region, binary file, duplicate diff entry, unmatched line in an added file) classify as `introduced` with `reason` prefixed `ambiguous_`. See [docs/attribution.md](docs/attribution.md) for the full decision table.
+- **`koality-diff-gate` CLI** (`src/diff_gate/cli.py`): `load` echoes parsed diff + validated envelope canonically; `attribute` emits deterministic hunk attribution JSON (`sort_keys=True`, `indent=2`, LF line endings, trailing newline).
 - **Offline & deterministic**: pure Python, no LLM calls, no network calls, byte-identical output for identical inputs.
 
-Hunk attribution, severity policy configuration, gate reporting, GitHub Action packaging, multi-language line-mapping edge cases, and v1.0 release are **not implemented yet** — see [Roadmap](#roadmap) below.
+Severity policy configuration, gate reporting, GitHub Action packaging, multi-language line-mapping edge cases, and v1.0 release are **not implemented yet** — see [Roadmap](#roadmap) below.
 
 ## Install
 
@@ -47,7 +48,13 @@ python -m pip install -e ".[dev]"
 # Load a unified diff and an envelope v0 JSON, echoing canonical JSON to stdout
 koality-diff-gate load --diff tests/fixtures/sample_changes.diff --envelope tests/fixtures/sample_envelope.json
 
-# Write canonical JSON to a file
+# Attribute findings onto diff hunks (default mode: added)
+koality-diff-gate attribute --diff tests/fixtures/sample_changes.diff --envelope tests/fixtures/sample_envelope.json
+
+# Write attribution report to a file (or pass --mode diff_context / --mode file)
+koality-diff-gate attribute --diff changes.diff --envelope findings.json --out attributed.json
+
+# Write canonical load JSON to a file
 koality-diff-gate load --diff changes.diff --envelope findings.json --out loaded.json
 
 # Read diff or envelope from stdin (not both at once)
@@ -84,7 +91,7 @@ pytest tests
 | Slice | Scope | Status |
 | --- | --- | --- |
 | Slice 0 | Unified-diff parser, vendored envelope v0 reader/validator, `koality-diff-gate load` CLI, golden & adversarial tests | **Implemented** |
-| Slice 1 | Hunk attribution (`introduced` / `pre-existing` / `outside-diff`) with documented decision table | Planned |
+| Slice 1 | Hunk attribution (`introduced` / `pre-existing` / `outside-diff`) with documented [decision table](docs/attribution.md) and `attribute` CLI | **Implemented** |
 | Slice 2 | Versioned severity policy config (`policy_version`) and overrides | Planned |
 | Slice 3 | Gate report JSON + `gate` CLI command with exit code `1` for blocking findings | Planned |
 | Slice 4 | GitHub Action (`action.yml`) + published container image | Planned |

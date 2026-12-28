@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.resources
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,9 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 SCHEMA_FILENAME = "findings-envelope-v0.schema.json"
 MAX_JSON_DEPTH = 64
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_EXT_KEY_RE = re.compile(r"ext_[a-z0-9]+_[a-z0-9_]+")
+_RFC3339_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 
 
 class EnvelopeError(ValueError):
@@ -64,23 +68,46 @@ def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
             depth -= 1
 
 
+def _reject_unpaired_surrogates(value: Any) -> None:
+    """Iteratively reject unpaired UTF-16 surrogate code points in keys and strings."""
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            for ch in item:
+                code = ord(ch)
+                if 0xD800 <= code <= 0xDFFF:
+                    raise EnvelopeError(
+                        "Invalid strict RFC 8259 JSON: unpaired UTF-16 surrogate not allowed"
+                    )
+        elif isinstance(item, dict):
+            for key, val in item.items():
+                stack.append(key)
+                stack.append(val)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
 def strict_json_loads(text: str) -> Any:
     """Parse JSON strictly per RFC 8259.
 
     Rejects ``NaN``, ``Infinity``, ``-Infinity``, duplicate object keys,
-    excessive nesting depth, and catches ``RecursionError`` as ``EnvelopeError``.
+    excessive nesting depth, unpaired UTF-16 surrogates, and catches
+    ``RecursionError`` as ``EnvelopeError``.
     """
     if not isinstance(text, str):
         raise EnvelopeError("Envelope input must be a string")
     _check_json_depth(text)
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             parse_constant=_reject_json_constant,
             object_pairs_hook=_reject_duplicate_keys,
         )
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise EnvelopeError(f"Invalid strict RFC 8259 JSON: {exc}") from exc
+    _reject_unpaired_surrogates(parsed)
+    return parsed
 
 
 def canonical_json_dumps(obj: Any) -> str:
@@ -125,11 +152,10 @@ def load_envelope_v0_schema() -> dict[str, Any]:
 
 
 def _validate_rfc3339_utc(value: str) -> None:
-    """Validate that a string is a valid calendar RFC 3339 UTC timestamp."""
-    raw = value.strip()
-    if not raw or not raw.endswith("Z"):
+    """Validate that a string is a strict calendar RFC 3339 UTC timestamp."""
+    if not value or _RFC3339_UTC_RE.fullmatch(value) is None:
         raise ValueError(f"Invalid RFC 3339 UTC timestamp: {value!r}")
-    parsed = datetime.fromisoformat(raw[:-1] + "+00:00")
+    parsed = datetime.fromisoformat(value[:-1] + "+00:00")
     if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
         raise ValueError(f"Timestamp must be UTC: {value!r}")
 
@@ -167,10 +193,49 @@ def validate_envelope(
         json_path = ".".join(str(part) for part in err.absolute_path) or "$"
         errors.append(f"{json_path}: {err.message}")
 
+    if isinstance(data, dict):
+        # Enforce strict end-of-string matching (Python re's '$' permits trailing '\n').
+        for key in data:
+            if (
+                isinstance(key, str)
+                and key.startswith("ext_")
+                and _EXT_KEY_RE.fullmatch(key) is None
+            ):
+                errors.append(
+                    f"$: extension key {key!r} does not strictly match ^ext_[a-z0-9]+_[a-z0-9_]+$"
+                )
+
     if isinstance(data, dict) and isinstance(data.get("findings"), list):
         for idx, finding in enumerate(data["findings"]):
             if not isinstance(finding, dict):
                 continue
+            for key in finding:
+                if (
+                    isinstance(key, str)
+                    and key.startswith("ext_")
+                    and _EXT_KEY_RE.fullmatch(key) is None
+                ):
+                    errors.append(
+                        f"findings.{idx}: extension key {key!r} does not strictly match ^ext_[a-z0-9]+_[a-z0-9_]+$"
+                    )
+            for field_name in ("finding_id", "evidence_hash"):
+                val = finding.get(field_name)
+                if isinstance(val, str) and _HEX64_RE.fullmatch(val) is None:
+                    errors.append(
+                        f"findings.{idx}.{field_name}: must strictly match ^[0-9a-f]{{64}}$ (no trailing newline)"
+                    )
+            timestamps = finding.get("timestamps")
+            if isinstance(timestamps, dict):
+                for ts_name in ("ingested_at", "scan_time"):
+                    if ts_name in timestamps:
+                        ts_val = timestamps[ts_name]
+                        if (
+                            isinstance(ts_val, str)
+                            and _RFC3339_UTC_RE.fullmatch(ts_val) is None
+                        ):
+                            errors.append(
+                                f"findings.{idx}.timestamps.{ts_name}: must strictly match RFC 3339 UTC format (no whitespace/newline)"
+                            )
             location = finding.get("location")
             if not isinstance(location, dict):
                 continue

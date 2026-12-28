@@ -34,13 +34,18 @@ def _read_input(path_arg: str) -> str:
 
 def _write_output(path_arg: str | None, content: str) -> None:
     """Write deterministic LF UTF-8 text to a file path or stdout."""
+    encoded = content.encode("utf-8")
     if path_arg is None or path_arg == "-":
-        sys.stdout.write(content)
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(encoded)
+            sys.stdout.buffer.flush()
+        else:
+            sys.stdout.write(content)
         return
     out_path = Path(path_arg)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(content)
+    with out_path.open("wb") as fh:
+        fh.write(encoded)
 
 
 def _cmd_load(args: argparse.Namespace) -> int:
@@ -88,12 +93,15 @@ def _cmd_load(args: argparse.Namespace) -> int:
     }
     try:
         serialized = canonical_json_dumps(payload)
-    except ValueError as exc:
+    except (ValueError, UnicodeEncodeError) as exc:
         print(f"error: failed to serialize canonical JSON: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
 
     try:
         _write_output(args.out_path, serialized)
+    except UnicodeEncodeError as exc:
+        print(f"error: failed to encode output as UTF-8: {exc}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
     except OSError as exc:
         print(f"error: failed to write output: {exc}", file=sys.stderr)
         return EXIT_USAGE_ERROR

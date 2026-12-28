@@ -73,10 +73,8 @@ def test_cli_load_stdout_and_stdin() -> None:
         check=False,
     )
     assert proc.returncode == EXIT_OK
-    assert (
-        proc.stdout.replace(b"\r\n", b"\n")
-        == (GOLDEN / "sample_load.json").read_bytes()
-    )
+    assert b"\r\n" not in proc.stdout
+    assert proc.stdout == (GOLDEN / "sample_load.json").read_bytes()
 
 
 def test_cli_version_flag(capsys) -> None:
@@ -138,5 +136,40 @@ def test_cli_exit_code_3_for_adversarial_inputs(tmp_path: Path) -> None:
     )
     assert (
         main(["load", "--diff", str(traversal_diff), "--envelope", str(valid_env)])
+        == EXIT_INPUT_ERROR
+    )
+
+    # Unpaired UTF-16 surrogate in envelope
+    surrogate_env = tmp_path / "surrogate.json"
+    surrogate_env.write_text(
+        '{"envelope_version": "0", "x": "\\uD800"}', encoding="utf-8"
+    )
+    assert (
+        main(["load", "--diff", str(valid_diff), "--envelope", str(surrogate_env)])
+        == EXIT_INPUT_ERROR
+    )
+
+
+def test_cli_exit_code_3_on_unicode_encode_error(tmp_path: Path, monkeypatch) -> None:
+    valid_diff = FIXTURES / "sample_changes.diff"
+    valid_env = FIXTURES / "sample_envelope.json"
+    out_path = tmp_path / "out.json"
+
+    def _boom(_path: str | None, _content: str) -> None:
+        raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr("diff_gate.cli._write_output", _boom)
+    assert (
+        main(
+            [
+                "load",
+                "--diff",
+                str(valid_diff),
+                "--envelope",
+                str(valid_env),
+                "--out",
+                str(out_path),
+            ]
+        )
         == EXIT_INPUT_ERROR
     )

@@ -75,6 +75,64 @@ def test_strict_json_catches_recursion_error(monkeypatch: pytest.MonkeyPatch) ->
         strict_json_loads("{}")
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"msg": "\\uD800"}',
+        '{"msg": "\\uDC00"}',
+        '{"\\uD83D": "bad key"}',
+    ],
+)
+def test_strict_json_rejects_unpaired_surrogates(payload: str) -> None:
+    with pytest.raises(EnvelopeError, match="unpaired UTF-16 surrogate"):
+        strict_json_loads(payload)
+
+
+def test_strict_json_allows_valid_surrogate_pair() -> None:
+    parsed = strict_json_loads('{"emoji": "\\uD83D\\uDE00"}')
+    assert parsed["emoji"] == "😀"
+
+
+@pytest.mark.parametrize(
+    "bad_field,bad_value",
+    [
+        ("finding_id", "a" * 64 + "\n"),
+        ("evidence_hash", "1" * 64 + "\n"),
+    ],
+)
+def test_validate_rejects_trailing_newline_on_hex_fields(
+    bad_field: str, bad_value: str
+) -> None:
+    data = _load_sample()
+    data["findings"][0][bad_field] = bad_value
+    errors = validate_envelope(data)
+    assert any(bad_field in err for err in errors)
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        "2026-12-28T12:00:00Z\n",
+        " 2026-12-28T12:00:00Z",
+        "2026-12-28T12:00:00Z ",
+    ],
+)
+def test_validate_rejects_whitespace_or_newline_on_timestamps(bad_ts: str) -> None:
+    data = _load_sample()
+    data["findings"][0]["timestamps"]["ingested_at"] = bad_ts
+    errors = validate_envelope(data)
+    assert any("ingested_at" in err for err in errors)
+
+
+def test_validate_rejects_trailing_newline_on_ext_keys() -> None:
+    data = _load_sample()
+    data["ext_synth_bad\n"] = True
+    data["findings"][0]["ext_synth_item\n"] = True
+    errors = validate_envelope(data)
+    assert any("ext_synth_bad" in err for err in errors)
+    assert any("ext_synth_item" in err for err in errors)
+
+
 def test_validate_rejects_end_line_less_than_start_line() -> None:
     data = _load_sample()
     data["findings"][0]["location"]["start_line"] = 10

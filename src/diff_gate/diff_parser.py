@@ -60,6 +60,8 @@ class _MutableFileDiff:
     saw_unified_new: bool = False
     saw_old_dev_null: bool = False
     saw_new_dev_null: bool = False
+    saw_new_file_mode: bool = False
+    saw_deleted_file_mode: bool = False
     has_git_header: bool = False
     hunks: list[dict[str, Any]] = field(default_factory=list)
 
@@ -224,6 +226,25 @@ def _parse_git_diff_header_paths(rest: str) -> tuple[str, str]:
                 )
         else:
             new_raw = new_part
+    elif rest.endswith('"'):
+        # Mixed unquoted old path + C-quoted new path (e.g. a/old.py "b/caf\303\251.py").
+        candidates: list[tuple[str, str]] = []
+        idx = rest.find(' "')
+        while idx != -1:
+            new_part = rest[idx + 1 :]
+            try:
+                decoded_new, end_new = _decode_c_quoted(new_part)
+            except DiffParseError:
+                idx = rest.find(' "', idx + 1)
+                continue
+            if end_new == len(new_part):
+                candidates.append((rest[:idx], decoded_new))
+            idx = rest.find(' "', idx + 1)
+        if len(candidates) != 1:
+            raise DiffParseError(
+                f"Malformed or ambiguous 'diff --git' header: diff --git {rest}"
+            )
+        old_raw, new_raw = candidates[0]
     else:
         split_marker = " b/"
         if split_marker not in rest:
@@ -238,22 +259,21 @@ def _parse_git_diff_header_paths(rest: str) -> tuple[str, str]:
             old_raw = left
             new_raw = "b/" + right
         else:
-            # Disambiguate paths containing literal " b/" by checking midpoint equality.
-            old_raw = ""
-            new_raw = ""
+            # Disambiguate paths containing literal " b/" only when a unique midpoint matches.
+            matches: list[tuple[str, str]] = []
             idx = rest.find(split_marker)
             while idx != -1:
                 left = rest[:idx]
                 right = rest[idx + 1 :]
                 if left.startswith("a/") and right.startswith("b/"):
                     if left[2:] == right[2:]:
-                        old_raw, new_raw = left, right
-                        break
+                        matches.append((left, right))
                 idx = rest.find(split_marker, idx + 1)
-            if not old_raw:
-                left, right = rest.rsplit(split_marker, 1)
-                old_raw = left
-                new_raw = "b/" + right
+            if len(matches) != 1:
+                raise DiffParseError(
+                    f"Ambiguous 'diff --git' header with multiple ' b/' markers: diff --git {rest}"
+                )
+            old_raw, new_raw = matches[0]
 
     if not old_raw.startswith("a/") and old_raw != "/dev/null":
         old_validated = validate_diff_path(old_raw)
@@ -314,6 +334,19 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
     if entry.saw_unified_old != entry.saw_unified_new:
         raise DiffParseError("Incomplete unified diff header (missing --- or +++ line)")
 
+    if entry.saw_new_file_mode and entry.saw_deleted_file_mode:
+        raise DiffParseError(
+            "File entry cannot declare both 'new file mode' and 'deleted file mode'"
+        )
+    if entry.saw_new_file_mode and entry.saw_unified_old and not entry.saw_old_dev_null:
+        raise DiffParseError("'new file mode' requires '--- /dev/null'")
+    if (
+        entry.saw_deleted_file_mode
+        and entry.saw_unified_new
+        and not entry.saw_new_dev_null
+    ):
+        raise DiffParseError("'deleted file mode' requires '+++ /dev/null'")
+
     if entry.copy_from is not None:
         status = "copied"
         old_path: str | None = entry.copy_from
@@ -325,14 +358,14 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
     else:
         old_path = (
             None
-            if entry.saw_old_dev_null
+            if entry.saw_old_dev_null or entry.saw_new_file_mode
             else (
                 entry.old_path if entry.old_path is not None else entry.header_old_path
             )
         )
         new_path = (
             None
-            if entry.saw_new_dev_null
+            if entry.saw_new_dev_null or entry.saw_deleted_file_mode
             else (
                 entry.new_path if entry.new_path is not None else entry.header_new_path
             )
@@ -345,6 +378,29 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
             status = "deleted"
         else:
             status = "modified"
+
+    if (
+        entry.has_git_header
+        and entry.rename_from is None
+        and entry.copy_from is None
+        and entry.saw_unified_old
+    ):
+        if (
+            not entry.saw_old_dev_null
+            and entry.header_old_path is not None
+            and entry.old_path != entry.header_old_path
+        ):
+            raise DiffParseError(
+                "'diff --git' old path disagrees with '---' unified diff header"
+            )
+        if (
+            not entry.saw_new_dev_null
+            and entry.header_new_path is not None
+            and entry.new_path != entry.header_new_path
+        ):
+            raise DiffParseError(
+                "'diff --git' new path disagrees with '+++' unified diff header"
+            )
 
     if entry.rename_from is not None and entry.saw_unified_old:
         if entry.old_path != entry.rename_from or entry.new_path != entry.rename_to:
@@ -611,12 +667,20 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
             idx += 1
             continue
 
+        if line.startswith("new file mode "):
+            current.saw_new_file_mode = True
+            idx += 1
+            continue
+
+        if line.startswith("deleted file mode "):
+            current.saw_deleted_file_mode = True
+            idx += 1
+            continue
+
         # Known git extended header metadata lines.
         if line.startswith(
             (
                 "index ",
-                "new file mode ",
-                "deleted file mode ",
                 "old mode ",
                 "new mode ",
                 "dissimilarity index ",

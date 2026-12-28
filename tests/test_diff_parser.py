@@ -240,3 +240,77 @@ def test_parse_allows_removal_of_triple_dash_inside_hunk() -> None:
     hunk = parsed["files"][0]["hunks"][0]
     assert hunk["removed_ranges"] == [{"end": 1, "start": 1}]
     assert hunk["added_ranges"] == [{"end": 1, "start": 1}]
+
+
+@pytest.mark.parametrize(
+    "header,expected_old,expected_new",
+    [
+        (
+            'diff --git a/old.py "b/caf\\303\\251.py"\n',
+            "old.py",
+            "café.py",
+        ),
+        (
+            'diff --git a/old.py "b/dir b/new.py"\n',
+            "old.py",
+            "dir b/new.py",
+        ),
+    ],
+)
+def test_parse_mixed_unquoted_old_and_quoted_new_header(
+    header: str, expected_old: str, expected_new: str
+) -> None:
+    diff_text = (
+        f"{header}"
+        "similarity index 100%\n"
+        f"rename from {expected_old}\n"
+        f"rename to {expected_new}\n"
+    )
+    parsed = parse_unified_diff(diff_text)
+    assert parsed["files"][0]["old_path"] == expected_old
+    assert parsed["files"][0]["new_path"] == expected_new
+    assert parsed["files"][0]["status"] == "renamed"
+
+
+def test_parse_rejects_ambiguous_multi_b_slash_header() -> None:
+    bad_diff = (
+        "diff --git a/foo b/bar b/baz\n--- a/foo\n+++ b/baz\n@@ -1 +1 @@\n-a\n+b\n"
+    )
+    with pytest.raises(DiffParseError, match="Ambiguous"):
+        parse_unified_diff(bad_diff)
+
+
+def test_parse_empty_new_and_deleted_file_modes() -> None:
+    diff_text = (
+        "diff --git a/empty_new.txt b/empty_new.txt\n"
+        "new file mode 100644\n"
+        "index 0000000..e69de29\n"
+        "diff --git a/empty_old.txt b/empty_old.txt\n"
+        "deleted file mode 100644\n"
+        "index e69de29..0000000\n"
+    )
+    parsed = parse_unified_diff(diff_text)
+    by_status = {f["status"]: f for f in parsed["files"]}
+    assert by_status["added"]["old_path"] is None
+    assert by_status["added"]["new_path"] == "empty_new.txt"
+    assert by_status["deleted"]["old_path"] == "empty_old.txt"
+    assert by_status["deleted"]["new_path"] is None
+
+
+def test_parse_rejects_conflicting_new_and_deleted_file_modes() -> None:
+    bad_diff = (
+        "diff --git a/x.py b/x.py\nnew file mode 100644\ndeleted file mode 100644\n"
+    )
+    with pytest.raises(DiffParseError, match="both"):
+        parse_unified_diff(bad_diff)
+
+
+def test_parse_rejects_git_header_disagreeing_with_unified_headers() -> None:
+    bad_diff = (
+        "diff --git a/expected.py b/expected.py\n"
+        "--- a/other.py\n"
+        "+++ b/expected.py\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(bad_diff)

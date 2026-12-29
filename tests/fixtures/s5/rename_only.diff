@@ -1,0 +1,12 @@
+diff --git a/pkg/old_server.go b/pkg/new_server.go
+similarity index 100%
+rename from pkg/old_server.go
+rename to pkg/new_server.go
+diff --git a/src/old_module.py b/src/new_module.py
+similarity index 100%
+rename from src/old_module.py
+rename to src/new_module.py
+diff --git a/web/oldView.ts b/web/newView.ts
+similarity index 100%
+rename from web/oldView.ts
+rename to web/newView.ts

@@ -1,0 +1,105 @@
+{
+  "engine": {
+    "name": "koality-findings-normalizer",
+    "version": "0.1.0"
+  },
+  "envelope_version": "0",
+  "findings": [
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "finding_id": "0001111111111111111111111111111111111111111111111111111111111111",
+      "location": {
+        "path": "src/newHandler.ts",
+        "start_line": 2
+      },
+      "message": "Synthetic finding SYNTH-TS-MOVED-EXACT.",
+      "rule_id": "SYNTH-TS-MOVED-EXACT",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "finding_id": "0002222222222222222222222222222222222222222222222222222222222222",
+      "location": {
+        "path": "src/newHandler.ts",
+        "start_line": 3
+      },
+      "message": "Synthetic finding SYNTH-TS-MOVED-FUZZY.",
+      "rule_id": "SYNTH-TS-MOVED-FUZZY",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+      "finding_id": "0003333333333333333333333333333333333333333333333333333333333333",
+      "location": {
+        "path": "src/newHandler.ts",
+        "start_line": 4
+      },
+      "message": "Synthetic finding SYNTH-TS-NEW.",
+      "rule_id": "SYNTH-TS-NEW",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "4444444444444444444444444444444444444444444444444444444444444444",
+      "finding_id": "0004444444444444444444444444444444444444444444444444444444444444",
+      "location": {
+        "path": "dist/bundle.min.js",
+        "start_line": 1
+      },
+      "message": "Synthetic finding SYNTH-TS-GEN.",
+      "rule_id": "SYNTH-TS-GEN",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    }
+  ],
+  "pack": {
+    "name": "sarif-2.1.0",
+    "version": "0.1.0"
+  }
+}

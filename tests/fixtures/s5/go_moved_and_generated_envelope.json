@@ -1,0 +1,82 @@
+{
+  "engine": {
+    "name": "koality-findings-normalizer",
+    "version": "0.1.0"
+  },
+  "envelope_version": "0",
+  "findings": [
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "finding_id": "0001111111111111111111111111111111111111111111111111111111111111",
+      "location": {
+        "path": "pkg/server/handler.go",
+        "start_line": 15
+      },
+      "message": "Synthetic finding SYNTH-GO-MOVED.",
+      "rule_id": "SYNTH-GO-MOVED",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "finding_id": "0002222222222222222222222222222222222222222222222222222222222222",
+      "location": {
+        "path": "proto/service.pb.go",
+        "start_line": 2
+      },
+      "message": "Synthetic finding SYNTH-GO-GEN.",
+      "rule_id": "SYNTH-GO-GEN",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+      "finding_id": "0003333333333333333333333333333333333333333333333333333333333333",
+      "location": {
+        "path": "assets/embed.bin",
+        "start_line": 1
+      },
+      "message": "Synthetic finding SYNTH-GO-BIN.",
+      "rule_id": "SYNTH-GO-BIN",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    }
+  ],
+  "pack": {
+    "name": "sarif-2.1.0",
+    "version": "0.1.0"
+  }
+}

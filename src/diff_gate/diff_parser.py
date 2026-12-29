@@ -19,12 +19,17 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: (.*))?$")
-_SIMILARITY_RE = re.compile(r"^similarity index (\d+)%$")
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-_NETWORK_DOUBLE_SLASH_RE = re.compile(r"^//")
+_HUNK_HEADER_RE = re.compile(
+    r"\A@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: (.*))?\Z",
+    re.ASCII,
+)
+_SIMILARITY_RE = re.compile(r"\Asimilarity index ([0-9]+)%\Z", re.ASCII)
+_WINDOWS_DRIVE_RE = re.compile(r"\A[A-Za-z]:", re.ASCII)
+_SCHEME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*://", re.ASCII)
+_NETWORK_DOUBLE_SLASH_RE = re.compile(r"\A//", re.ASCII)
 _NO_NEWLINE_MARKER = r"\ No newline at end of file"
+_MAX_HUNK_NUMBER_DIGITS = 9
+_MAX_SIMILARITY_DIGITS = 3
 
 _C_ESCAPE_MAP = {
     "a": 0x07,
@@ -593,10 +598,14 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
 def _parse_hunk(
     lines: list[str],
     start_idx: int,
+    *,
+    include_lines: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Parse one unified-diff hunk starting at ``start_idx``.
 
-    Returns ``(hunk_dict, next_line_index)``.
+    Returns ``(hunk_dict, next_line_index)``. When ``include_lines`` is True,
+    the returned hunk also includes ``added_lines`` and ``removed_lines``
+    records (``{"line": int, "text": str}``) for downstream line mapping.
     """
     header_line = lines[start_idx]
     match = _HUNK_HEADER_RE.match(header_line)
@@ -604,6 +613,12 @@ def _parse_hunk(
         raise DiffParseError(
             f"Malformed hunk header at line {start_idx + 1}: {header_line!r}"
         )
+
+    for raw_num in match.group(1, 2, 3, 4):
+        if raw_num is not None and len(raw_num) > _MAX_HUNK_NUMBER_DIGITS:
+            raise DiffParseError(
+                f"Hunk header integer exceeds {_MAX_HUNK_NUMBER_DIGITS} digits: {header_line!r}"
+            )
 
     old_start = int(match.group(1))
     old_count = int(match.group(2)) if match.group(2) is not None else 1
@@ -621,6 +636,8 @@ def _parse_hunk(
     new_seen = 0
     added_lines: list[int] = []
     removed_lines: list[int] = []
+    added_entries: list[dict[str, Any]] = []
+    removed_entries: list[dict[str, Any]] = []
 
     idx = start_idx + 1
     total = len(lines)
@@ -641,10 +658,14 @@ def _parse_hunk(
             new_seen += 1
         elif prefix == "-":
             removed_lines.append(old_cursor)
+            if include_lines:
+                removed_entries.append({"line": old_cursor, "text": line[1:]})
             old_cursor += 1
             old_seen += 1
         elif prefix == "+":
             added_lines.append(new_cursor)
+            if include_lines:
+                added_entries.append({"line": new_cursor, "text": line[1:]})
             new_cursor += 1
             new_seen += 1
         else:
@@ -672,17 +693,32 @@ def _parse_hunk(
         "old_start": old_start,
         "removed_ranges": _coalesce_line_ranges(removed_lines),
     }
+    if include_lines:
+        hunk["added_lines"] = added_entries
+        hunk["removed_lines"] = removed_entries
     return hunk, idx
 
 
-def parse_unified_diff(text: str) -> dict[str, Any]:
+def parse_unified_diff(
+    text: str,
+    *,
+    include_lines: bool = False,
+) -> dict[str, Any]:
     """Parse a unified diff string into a canonical, deterministic dictionary.
+
+    Handles CRLF/LF/CR line endings and strips a single leading UTF-8 BOM
+    (``\\ufeff``) when present. When ``include_lines`` is True, each hunk also
+    includes exact ``added_lines`` and ``removed_lines`` entries for
+    line-mapping and moved-code analysis.
 
     Raises ``DiffParseError`` on malformed diff syntax, mismatched hunk line
     counts, or unsafe/traversal paths.
     """
     if not isinstance(text, str):
         raise DiffParseError("Diff input must be a string")
+
+    if text.startswith("\ufeff"):
+        text = text[1:]
 
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized.strip():
@@ -728,7 +764,7 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
                 raise DiffParseError(
                     f"Hunk header found before any file header at line {idx + 1}: {line!r}"
                 )
-            hunk, idx = _parse_hunk(lines, idx)
+            hunk, idx = _parse_hunk(lines, idx, include_lines=include_lines)
             current.hunks.append(hunk)
             continue
 
@@ -820,7 +856,10 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
 
         sim_match = _SIMILARITY_RE.match(line)
         if sim_match:
-            score = int(sim_match.group(1))
+            digits = sim_match.group(1)
+            if len(digits) > _MAX_SIMILARITY_DIGITS:
+                raise DiffParseError(f"Invalid similarity index: {line!r}")
+            score = int(digits)
             if score < 0 or score > 100:
                 raise DiffParseError(f"Invalid similarity index: {line!r}")
             current.similarity_index = score

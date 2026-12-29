@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Sequence
 
 from diff_gate import ENGINE_NAME, ENVELOPE_VERSION, __version__
 from diff_gate.attribution import (
@@ -24,6 +24,20 @@ from diff_gate.attribution import (
     VALID_MODES,
     AttributionError,
     attribute_findings,
+)
+from diff_gate.line_mapping import (
+    DEFAULT_BINARY_FILES,
+    DEFAULT_GENERATED_FILES,
+    DEFAULT_GENERATED_PATTERNS,
+    DEFAULT_MOVED_LINES,
+    DEFAULT_MOVED_SIMILARITY_THRESHOLD,
+    LineMappingError,
+    build_line_map,
+    validate_binary_files_policy,
+    validate_generated_files_policy,
+    validate_generated_patterns,
+    validate_moved_lines_policy,
+    validate_similarity_threshold,
 )
 from diff_gate.policy import (
     PolicyError,
@@ -63,11 +77,64 @@ class GateError(ValueError):
     """Raised when gate evaluation is invoked with invalid configuration or state."""
 
 
+def _build_line_mapping_digest_block(
+    *,
+    moved_lines: str = DEFAULT_MOVED_LINES,
+    moved_similarity_threshold: float = DEFAULT_MOVED_SIMILARITY_THRESHOLD,
+    generated_files: str = DEFAULT_GENERATED_FILES,
+    generated_patterns: Sequence[str] | None = None,
+    binary_files: str = DEFAULT_BINARY_FILES,
+) -> dict[str, Any] | None:
+    """Return canonical line-mapping digest fields when any option is non-default."""
+    try:
+        moved_policy = validate_moved_lines_policy(moved_lines)
+        threshold = validate_similarity_threshold(moved_similarity_threshold)
+        gen_policy = validate_generated_files_policy(generated_files)
+        bin_policy = validate_binary_files_policy(binary_files)
+        validated_patterns = (
+            None
+            if generated_patterns is None
+            else validate_generated_patterns(generated_patterns)
+        )
+    except LineMappingError as exc:
+        raise GateError(str(exc)) from exc
+
+    is_default = (
+        moved_policy == DEFAULT_MOVED_LINES
+        and threshold == DEFAULT_MOVED_SIMILARITY_THRESHOLD
+        and gen_policy == DEFAULT_GENERATED_FILES
+        and validated_patterns is None
+        and bin_policy == DEFAULT_BINARY_FILES
+    )
+    if is_default:
+        return None
+
+    effective_patterns = (
+        list(DEFAULT_GENERATED_PATTERNS)
+        if validated_patterns is None
+        else list(validated_patterns)
+    )
+    block: dict[str, Any] = {
+        "binary_files": bin_policy,
+        "generated_files": gen_policy,
+        "moved_lines": moved_policy,
+        "moved_similarity_threshold": threshold,
+    }
+    if gen_policy == "exclude" or validated_patterns is not None:
+        block["generated_patterns"] = sorted(effective_patterns)
+    return block
+
+
 def compute_policy_digest(
     *,
     fail_on: str,
     mode: str,
     fail_closed: bool = True,
+    moved_lines: str = DEFAULT_MOVED_LINES,
+    moved_similarity_threshold: float = DEFAULT_MOVED_SIMILARITY_THRESHOLD,
+    generated_files: str = DEFAULT_GENERATED_FILES,
+    generated_patterns: Sequence[str] | None = None,
+    binary_files: str = DEFAULT_BINARY_FILES,
 ) -> str:
     """Return lowercase SHA-256 hex digest of the compact canonical effective policy."""
     if fail_on not in SEVERITY_RANK:
@@ -80,11 +147,20 @@ def compute_policy_digest(
         raise GateError(
             f"Unsupported attribution mode {mode!r}; expected one of: {supported}"
         )
-    effective_policy = {
+    effective_policy: dict[str, Any] = {
         "fail_closed": bool(fail_closed),
         "fail_on": fail_on,
         "mode": mode,
     }
+    line_mapping_block = _build_line_mapping_digest_block(
+        moved_lines=moved_lines,
+        moved_similarity_threshold=moved_similarity_threshold,
+        generated_files=generated_files,
+        generated_patterns=generated_patterns,
+        binary_files=binary_files,
+    )
+    if line_mapping_block is not None:
+        effective_policy["line_mapping"] = line_mapping_block
     compact = json.dumps(
         effective_policy,
         sort_keys=True,
@@ -207,6 +283,11 @@ def evaluate_gate(
     fail_on: str = DEFAULT_FAIL_ON,
     mode: str = DEFAULT_MODE,
     policy: dict[str, Any] | None = None,
+    moved_lines: str = DEFAULT_MOVED_LINES,
+    moved_similarity_threshold: float = DEFAULT_MOVED_SIMILARITY_THRESHOLD,
+    generated_files: str = DEFAULT_GENERATED_FILES,
+    generated_patterns: Sequence[str] | None = None,
+    binary_files: str = DEFAULT_BINARY_FILES,
 ) -> dict[str, Any]:
     """Evaluate a pull request diff and envelope v0 into a deterministic gate report.
 
@@ -246,8 +327,34 @@ def evaluate_gate(
             f"Unsupported attribution mode {effective_mode!r}; expected one of: {supported}"
         )
 
+    line_mapping_block = _build_line_mapping_digest_block(
+        moved_lines=moved_lines,
+        moved_similarity_threshold=moved_similarity_threshold,
+        generated_files=generated_files,
+        generated_patterns=generated_patterns,
+        binary_files=binary_files,
+    )
+    resolved_line_map: dict[str, Any] | None = None
+    if line_mapping_block is not None:
+        try:
+            resolved_line_map = build_line_map(
+                parsed_diff,
+                moved_lines=moved_lines,
+                moved_similarity_threshold=moved_similarity_threshold,
+                generated_files=generated_files,
+                generated_patterns=generated_patterns,
+                binary_files=binary_files,
+            )
+        except LineMappingError as exc:
+            raise GateError(str(exc)) from exc
+
     try:
-        attributed = attribute_findings(parsed_diff, envelope, mode=effective_mode)
+        attributed = attribute_findings(
+            parsed_diff,
+            envelope,
+            mode=effective_mode,
+            line_map=resolved_line_map,
+        )
     except AttributionError as exc:
         raise GateError(str(exc)) from exc
 
@@ -294,6 +401,16 @@ def evaluate_gate(
             r["reason"],
             r["diff_status"] or "",
             tuple((rng["start"], rng["end"]) for rng in r["matched_ranges"]),
+            tuple(
+                (
+                    m["to_line"],
+                    m["from_path"],
+                    m["from_line"],
+                    m["match_kind"],
+                    m["similarity"],
+                )
+                for m in r.get("moved_from", ())
+            ),
             not r["blocking"],
             r["gate_reason"],
             r.get("effective_severity", r["severity"]),
@@ -304,12 +421,31 @@ def evaluate_gate(
     verdict = VERDICT_FAIL if blocking_count > 0 else VERDICT_PASS
     exit_code = EXIT_FAIL if blocking_count > 0 else EXIT_PASS
     if normalized_policy is not None:
-        policy_digest = compute_policy_file_digest(normalized_policy)
+        base_policy_digest = compute_policy_file_digest(normalized_policy)
+        if line_mapping_block is not None:
+            combined = json.dumps(
+                {
+                    "line_mapping": line_mapping_block,
+                    "policy_digest": base_policy_digest,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            policy_digest = hashlib.sha256(combined.encode("utf-8")).hexdigest()
+        else:
+            policy_digest = base_policy_digest
     else:
         policy_digest = compute_policy_digest(
             fail_on=effective_fail_on,
             mode=effective_mode,
             fail_closed=True,
+            moved_lines=moved_lines,
+            moved_similarity_threshold=moved_similarity_threshold,
+            generated_files=generated_files,
+            generated_patterns=generated_patterns,
+            binary_files=binary_files,
         )
 
     report: dict[str, Any] = {
@@ -338,4 +474,6 @@ def evaluate_gate(
     }
     if normalized_policy is not None:
         report["policy_version"] = normalized_policy["policy_version"]
+    if "line_mapping" in attributed:
+        report["line_mapping"] = attributed["line_mapping"]
     return report

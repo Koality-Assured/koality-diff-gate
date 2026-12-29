@@ -65,6 +65,8 @@ Rules evaluate strictly top-down for each finding:
 > Note on pure deletions: a hunk with `new_count == 0` (e.g. `@@ -5,2 +4,0 @@`) contributes no post-side lines in either `added` or `diff_context` mode.
 >
 > Note on copied files' `old_path`: if a finding references only the unchanged source file of a `copy` entry (not any `new_path`), Rule 4 classifies it as `outside-diff` (`file_not_in_diff`).
+>
+> Note on Slice 5 line-mapping options: opt-in `--generated-files exclude` (`outside-diff` / `generated_file`), `--binary-files exclude` (`outside-diff` / `binary_file_excluded`), and `--moved-lines ignore|detect` (`pre-existing` / `moved_unchanged_line` or `introduced` / `moved_line_detected` with `moved_from` provenance) extend this decision table without changing default Slice 1–3 behavior. See [`docs/line-mapping.md`](line-mapping.md).
 
 ## Determinism Contract
 

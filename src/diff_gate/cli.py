@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import Sequence
 
 from diff_gate import __version__
+from diff_gate.attribution import (
+    DEFAULT_MODE,
+    VALID_MODES,
+    AttributionError,
+    attribute_findings,
+)
 from diff_gate.diff_parser import DiffParseError, parse_unified_diff
 from diff_gate.envelope import EnvelopeError, canonical_json_dumps, load_envelope_text
 
@@ -25,6 +31,8 @@ EXIT_INPUT_ERROR = 3
 def _read_input(path_arg: str) -> str:
     """Read UTF-8 text from a file path or stdin (``-``)."""
     if path_arg == "-":
+        if hasattr(sys.stdin, "buffer"):
+            return sys.stdin.buffer.read().decode("utf-8")
         return sys.stdin.read()
     path = Path(path_arg)
     if not path.exists() or not path.is_file():
@@ -48,9 +56,12 @@ def _write_output(path_arg: str | None, content: str) -> None:
         fh.write(encoded)
 
 
-def _cmd_load(args: argparse.Namespace) -> int:
-    """Load one unified diff and one envelope v0 JSON and echo both canonically."""
-    if args.diff_path == "-" and args.envelope_path == "-":
+def _load_diff_and_envelope(
+    diff_path: str,
+    envelope_path: str,
+) -> tuple[dict[str, object], dict[str, object]] | int:
+    """Read, parse, and validate diff and envelope inputs, returning an exit code on error."""
+    if diff_path == "-" and envelope_path == "-":
         print(
             "error: cannot read both --diff and --envelope from stdin ('-')",
             file=sys.stderr,
@@ -58,7 +69,7 @@ def _cmd_load(args: argparse.Namespace) -> int:
         return EXIT_USAGE_ERROR
 
     try:
-        diff_text = _read_input(args.diff_path)
+        diff_text = _read_input(diff_path)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE_ERROR
@@ -67,7 +78,7 @@ def _cmd_load(args: argparse.Namespace) -> int:
         return EXIT_INPUT_ERROR
 
     try:
-        envelope_text = _read_input(args.envelope_path)
+        envelope_text = _read_input(envelope_path)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE_ERROR
@@ -87,10 +98,11 @@ def _cmd_load(args: argparse.Namespace) -> int:
         print(f"error: invalid envelope: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
 
-    payload = {
-        "diff": parsed_diff,
-        "envelope": validated_envelope,
-    }
+    return parsed_diff, validated_envelope
+
+
+def _emit_json(out_path: str | None, payload: object) -> int:
+    """Serialize ``payload`` canonically and write raw UTF-8 LF bytes."""
     try:
         serialized = canonical_json_dumps(payload)
     except (ValueError, UnicodeEncodeError) as exc:
@@ -98,7 +110,7 @@ def _cmd_load(args: argparse.Namespace) -> int:
         return EXIT_INPUT_ERROR
 
     try:
-        _write_output(args.out_path, serialized)
+        _write_output(out_path, serialized)
     except UnicodeEncodeError as exc:
         print(f"error: failed to encode output as UTF-8: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
@@ -107,6 +119,39 @@ def _cmd_load(args: argparse.Namespace) -> int:
         return EXIT_USAGE_ERROR
 
     return EXIT_OK
+
+
+def _cmd_load(args: argparse.Namespace) -> int:
+    """Load one unified diff and one envelope v0 JSON and echo both canonically."""
+    loaded = _load_diff_and_envelope(args.diff_path, args.envelope_path)
+    if isinstance(loaded, int):
+        return loaded
+    parsed_diff, validated_envelope = loaded
+    return _emit_json(
+        args.out_path,
+        {
+            "diff": parsed_diff,
+            "envelope": validated_envelope,
+        },
+    )
+
+
+def _cmd_attribute(args: argparse.Namespace) -> int:
+    """Attribute findings in an envelope v0 JSON against a unified diff."""
+    loaded = _load_diff_and_envelope(args.diff_path, args.envelope_path)
+    if isinstance(loaded, int):
+        return loaded
+    parsed_diff, validated_envelope = loaded
+    try:
+        attributed = attribute_findings(
+            parsed_diff,
+            validated_envelope,
+            mode=args.mode,
+        )
+    except AttributionError as exc:
+        print(f"error: attribution failed: {exc}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
+    return _emit_json(args.out_path, attributed)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -145,6 +190,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output path for canonical JSON (defaults to stdout; '-' for stdout).",
     )
     load_parser.set_defaults(handler=_cmd_load)
+
+    attr_parser = subparsers.add_parser(
+        "attribute",
+        help="Attribute envelope v0 findings onto unified diff hunks deterministically.",
+    )
+    attr_parser.add_argument(
+        "--diff",
+        dest="diff_path",
+        required=True,
+        help="Path to unified diff file ('-' for stdin).",
+    )
+    attr_parser.add_argument(
+        "--envelope",
+        dest="envelope_path",
+        required=True,
+        help="Path to findings envelope v0 JSON file ('-' for stdin).",
+    )
+    attr_parser.add_argument(
+        "--out",
+        dest="out_path",
+        default=None,
+        help="Output path for canonical JSON (defaults to stdout; '-' for stdout).",
+    )
+    attr_parser.add_argument(
+        "--mode",
+        dest="mode",
+        choices=VALID_MODES,
+        default=DEFAULT_MODE,
+        help=f"Attribution filter mode (default: {DEFAULT_MODE}).",
+    )
+    attr_parser.set_defaults(handler=_cmd_attribute)
     return parser
 
 

@@ -21,9 +21,8 @@ from typing import Any
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: (.*))?$")
 _SIMILARITY_RE = re.compile(r"^similarity index (\d+)%$")
-_BINARY_FILES_RE = re.compile(r"^Binary files (.+) and (.+) differ$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _NETWORK_DOUBLE_SLASH_RE = re.compile(r"^//")
 _NO_NEWLINE_MARKER = r"\ No newline at end of file"
 
@@ -58,6 +57,9 @@ class _MutableFileDiff:
     is_binary: bool = False
     saw_unified_old: bool = False
     saw_unified_new: bool = False
+    saw_binary_files: bool = False
+    binary_old_path: str | None = None
+    binary_new_path: str | None = None
     saw_old_dev_null: bool = False
     saw_new_dev_null: bool = False
     saw_new_file_mode: bool = False
@@ -294,12 +296,79 @@ def _parse_git_diff_header_paths(rest: str) -> tuple[str, str]:
 
 
 def _parse_binary_line(line: str) -> tuple[str | None, str | None] | None:
-    """Parse ``Binary files <old> and <new> differ`` if matched."""
-    match = _BINARY_FILES_RE.match(line)
-    if not match:
+    """Parse ``Binary files <old> and <new> differ`` if matched.
+
+    Disambiguates paths containing literal ``" and "`` without greedy regex
+    backtracking, handling ``/dev/null``, C-quoted paths, mixed unquoted/quoted
+    pairs, and standard ``a/<path> and b/<path>`` markers.
+    """
+    prefix = "Binary files "
+    suffix = " differ"
+    if not (line.startswith(prefix) and line.endswith(suffix)):
         return None
-    old_token = _unquote_path(match.group(1))
-    new_token = _unquote_path(match.group(2))
+    rest = line[len(prefix) : -len(suffix)]
+    if not rest:
+        raise DiffParseError(f"Empty 'Binary files' marker: {line!r}")
+
+    if rest.startswith('"'):
+        old_token, end_old = _decode_c_quoted(rest)
+        sep = " and "
+        if not rest[end_old:].startswith(sep):
+            raise DiffParseError(f"Malformed 'Binary files' marker: {line!r}")
+        new_part = rest[end_old + len(sep) :]
+        new_token = _unquote_path(new_part)
+    elif rest.startswith("/dev/null and "):
+        old_token = "/dev/null"
+        new_token = _unquote_path(rest[len("/dev/null and ") :])
+    elif rest.endswith(" and /dev/null"):
+        old_token = _unquote_path(rest[: -len(" and /dev/null")])
+        new_token = "/dev/null"
+    elif rest.endswith('"'):
+        candidates: list[tuple[str, str]] = []
+        sep = ' and "'
+        idx = rest.find(sep)
+        while idx != -1:
+            new_part = rest[idx + len(" and ") :]
+            try:
+                decoded_new, end_new = _decode_c_quoted(new_part)
+            except DiffParseError:
+                idx = rest.find(sep, idx + 1)
+                continue
+            if end_new == len(new_part):
+                candidates.append((rest[:idx], decoded_new))
+            idx = rest.find(sep, idx + 1)
+        if len(candidates) != 1:
+            raise DiffParseError(
+                f"Malformed or ambiguous 'Binary files' marker: {line!r}"
+            )
+        old_token, new_token = candidates[0]
+    else:
+        split_marker = " and b/"
+        if split_marker in rest:
+            if rest.count(split_marker) == 1:
+                left, right = rest.split(split_marker, 1)
+                old_token = left
+                new_token = "b/" + right
+            else:
+                matches: list[tuple[str, str]] = []
+                idx = rest.find(split_marker)
+                while idx != -1:
+                    left = rest[:idx]
+                    right = rest[idx + len(" and ") :]
+                    if left.startswith("a/") and right.startswith("b/"):
+                        if left[2:] == right[2:]:
+                            matches.append((left, right))
+                    idx = rest.find(split_marker, idx + 1)
+                if len(matches) != 1:
+                    raise DiffParseError(
+                        f"Ambiguous 'Binary files' marker with multiple ' and b/' separators: {line!r}"
+                    )
+                old_token, new_token = matches[0]
+        elif rest.count(" and ") == 1:
+            old_token, new_token = rest.split(" and ", 1)
+        else:
+            raise DiffParseError(f"Ambiguous 'Binary files' marker: {line!r}")
+
     old_path = _parse_prefixed_header_path(old_token, "a/")
     new_path = _parse_prefixed_header_path(new_token, "b/")
     return old_path, new_path
@@ -346,6 +415,29 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
         and not entry.saw_new_dev_null
     ):
         raise DiffParseError("'deleted file mode' requires '+++ /dev/null'")
+    if (
+        entry.saw_new_file_mode
+        and entry.saw_binary_files
+        and entry.binary_old_path is not None
+    ):
+        raise DiffParseError(
+            "'new file mode' requires '/dev/null' as old path in 'Binary files' marker"
+        )
+    if (
+        entry.saw_deleted_file_mode
+        and entry.saw_binary_files
+        and entry.binary_new_path is not None
+    ):
+        raise DiffParseError(
+            "'deleted file mode' requires '/dev/null' as new path in 'Binary files' marker"
+        )
+
+    if (entry.saw_new_file_mode or entry.saw_deleted_file_mode) and (
+        entry.rename_from is not None or entry.copy_from is not None
+    ):
+        raise DiffParseError(
+            "File entry cannot combine 'new file mode'/'deleted file mode' with rename/copy headers"
+        )
 
     if entry.copy_from is not None:
         status = "copied"
@@ -402,6 +494,21 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
                 "'diff --git' new path disagrees with '+++' unified diff header"
             )
 
+    if entry.has_git_header and entry.rename_from is not None:
+        if (
+            entry.header_old_path != entry.rename_from
+            or entry.header_new_path != entry.rename_to
+        ):
+            raise DiffParseError(
+                "'diff --git' header paths disagree with rename headers"
+            )
+    if entry.has_git_header and entry.copy_from is not None:
+        if (
+            entry.header_old_path != entry.copy_from
+            or entry.header_new_path != entry.copy_to
+        ):
+            raise DiffParseError("'diff --git' header paths disagree with copy headers")
+
     if entry.rename_from is not None and entry.saw_unified_old:
         if entry.old_path != entry.rename_from or entry.new_path != entry.rename_to:
             raise DiffParseError(
@@ -411,6 +518,56 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
         if entry.old_path != entry.copy_from or entry.new_path != entry.copy_to:
             raise DiffParseError(
                 "Copy header paths disagree with ---/+++ unified diff headers"
+            )
+
+    if entry.saw_binary_files:
+        if entry.binary_old_path is None and entry.binary_new_path is None:
+            raise DiffParseError(
+                "'Binary files' marker has /dev/null for both old and new paths"
+            )
+        if entry.rename_from is not None:
+            if (
+                entry.binary_old_path != entry.rename_from
+                or entry.binary_new_path != entry.rename_to
+            ):
+                raise DiffParseError(
+                    "Binary files marker paths disagree with rename headers"
+                )
+        elif entry.copy_from is not None:
+            if (
+                entry.binary_old_path != entry.copy_from
+                or entry.binary_new_path != entry.copy_to
+            ):
+                raise DiffParseError(
+                    "Binary files marker paths disagree with copy headers"
+                )
+        elif entry.has_git_header:
+            allow_new_dev_null = (
+                entry.binary_old_path is None and entry.saw_new_file_mode
+            )
+            allow_deleted_dev_null = (
+                entry.binary_new_path is None and entry.saw_deleted_file_mode
+            )
+            if (
+                not allow_new_dev_null
+                and entry.binary_old_path != entry.header_old_path
+            ):
+                raise DiffParseError(
+                    "'diff --git' old path disagrees with 'Binary files' marker"
+                )
+            if (
+                not allow_deleted_dev_null
+                and entry.binary_new_path != entry.header_new_path
+            ):
+                raise DiffParseError(
+                    "'diff --git' new path disagrees with 'Binary files' marker"
+                )
+        if entry.saw_unified_old and (
+            entry.binary_old_path != entry.old_path
+            or entry.binary_new_path != entry.new_path
+        ):
+            raise DiffParseError(
+                "Binary files marker paths disagree with ---/+++ unified diff headers"
             )
 
     for hunk in entry.hunks:
@@ -559,6 +716,10 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
             continue
 
         if in_binary_patch:
+            if line.startswith("Binary files "):
+                raise DiffParseError(
+                    f"Unexpected 'Binary files' marker inside GIT binary patch at line {idx + 1}"
+                )
             idx += 1
             continue
 
@@ -616,6 +777,10 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
             )
 
         if line.startswith("rename from "):
+            if current.rename_from is not None:
+                raise DiffParseError(
+                    f"Duplicate 'rename from' header in diff entry at line {idx + 1}"
+                )
             current.rename_from = validate_diff_path(
                 _unquote_path(line[len("rename from ") :])
             )
@@ -623,6 +788,10 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
             continue
 
         if line.startswith("rename to "):
+            if current.rename_to is not None:
+                raise DiffParseError(
+                    f"Duplicate 'rename to' header in diff entry at line {idx + 1}"
+                )
             current.rename_to = validate_diff_path(
                 _unquote_path(line[len("rename to ") :])
             )
@@ -630,6 +799,10 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
             continue
 
         if line.startswith("copy from "):
+            if current.copy_from is not None:
+                raise DiffParseError(
+                    f"Duplicate 'copy from' header in diff entry at line {idx + 1}"
+                )
             current.copy_from = validate_diff_path(
                 _unquote_path(line[len("copy from ") :])
             )
@@ -637,6 +810,10 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
             continue
 
         if line.startswith("copy to "):
+            if current.copy_to is not None:
+                raise DiffParseError(
+                    f"Duplicate 'copy to' header in diff entry at line {idx + 1}"
+                )
             current.copy_to = validate_diff_path(_unquote_path(line[len("copy to ") :]))
             idx += 1
             continue
@@ -652,12 +829,21 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
 
         binary_paths = _parse_binary_line(line)
         if binary_paths is not None:
+            if current.saw_binary_files:
+                raise DiffParseError(
+                    f"Duplicate 'Binary files' marker in diff entry at line {idx + 1}"
+                )
             old_bin, new_bin = binary_paths
             current.is_binary = True
-            current.old_path = old_bin
-            current.new_path = new_bin
-            current.saw_old_dev_null = old_bin is None
-            current.saw_new_dev_null = new_bin is None
+            current.saw_binary_files = True
+            current.binary_old_path = old_bin
+            current.binary_new_path = new_bin
+            if not current.saw_unified_old:
+                current.old_path = old_bin
+                current.saw_old_dev_null = old_bin is None
+            if not current.saw_unified_new:
+                current.new_path = new_bin
+                current.saw_new_dev_null = new_bin is None
             idx += 1
             continue
 

@@ -314,3 +314,202 @@ def test_parse_rejects_git_header_disagreeing_with_unified_headers() -> None:
     )
     with pytest.raises(DiffParseError, match="disagrees"):
         parse_unified_diff(bad_diff)
+
+
+def test_parse_binary_files_with_and_in_filename() -> None:
+    diff_text = (
+        "diff --git a/assets/cats and dogs.bin b/assets/cats and dogs.bin\n"
+        "index 1111111..2222222 100644\n"
+        "Binary files a/assets/cats and dogs.bin and b/assets/cats and dogs.bin differ\n"
+        "diff --git a/assets/added and new.bin b/assets/added and new.bin\n"
+        "new file mode 100644\n"
+        "index 0000000..3333333\n"
+        "Binary files /dev/null and b/assets/added and new.bin differ\n"
+        "diff --git a/assets/old and gone.bin b/assets/old and gone.bin\n"
+        "deleted file mode 100644\n"
+        "index 4444444..0000000\n"
+        "Binary files a/assets/old and gone.bin and /dev/null differ\n"
+    )
+    parsed = parse_unified_diff(diff_text)
+    by_status = {f["status"]: f for f in parsed["files"]}
+    assert by_status["modified"]["old_path"] == "assets/cats and dogs.bin"
+    assert by_status["modified"]["new_path"] == "assets/cats and dogs.bin"
+    assert by_status["added"]["old_path"] is None
+    assert by_status["added"]["new_path"] == "assets/added and new.bin"
+    assert by_status["deleted"]["old_path"] == "assets/old and gone.bin"
+    assert by_status["deleted"]["new_path"] is None
+
+
+def test_parse_binary_files_quoted_and_mixed_with_and() -> None:
+    diff_text = (
+        'diff --git "a/a and b/file.bin" "b/a and b/file.bin"\n'
+        "index 1111111..2222222 100644\n"
+        'Binary files "a/a and b/file.bin" and "b/a and b/file.bin" differ\n'
+        'diff --git a/old.bin "b/new and caf\\303\\251.bin"\n'
+        "similarity index 100%\n"
+        "rename from old.bin\n"
+        "rename to new and café.bin\n"
+        'Binary files a/old.bin and "b/new and caf\\303\\251.bin" differ\n'
+    )
+    parsed = parse_unified_diff(diff_text)
+    assert len(parsed["files"]) == 2
+    assert parsed["files"][0]["new_path"] == "a and b/file.bin"
+    assert parsed["files"][1]["old_path"] == "old.bin"
+    assert parsed["files"][1]["new_path"] == "new and café.bin"
+
+
+def test_parse_binary_files_rejects_header_mismatches() -> None:
+    # Mismatch vs diff --git
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "index 1111111..2222222 100644\n"
+            "Binary files a/other.bin and b/img.bin differ\n"
+        )
+    # Mismatch vs rename headers
+    with pytest.raises(DiffParseError, match="disagree"):
+        parse_unified_diff(
+            "diff --git a/old.bin b/new.bin\n"
+            "rename from old.bin\n"
+            "rename to new.bin\n"
+            "Binary files a/old.bin and b/spoofed.bin differ\n"
+        )
+    # Mismatch vs copy headers
+    with pytest.raises(DiffParseError, match="disagree"):
+        parse_unified_diff(
+            "diff --git a/src.bin b/dst.bin\n"
+            "copy from src.bin\n"
+            "copy to dst.bin\n"
+            "Binary files a/wrong.bin and b/dst.bin differ\n"
+        )
+    # new file mode with non-/dev/null old binary path
+    with pytest.raises(DiffParseError, match="new file mode"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "new file mode 100644\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+        )
+    # deleted file mode with non-/dev/null new binary path
+    with pytest.raises(DiffParseError, match="deleted file mode"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "deleted file mode 100644\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+        )
+    # Duplicate Binary files marker
+    with pytest.raises(DiffParseError, match="Duplicate 'Binary files'"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+        )
+    # One-sided /dev/null without new file mode
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "Binary files /dev/null and b/img.bin differ\n"
+        )
+    # One-sided /dev/null without deleted file mode
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "Binary files a/img.bin and /dev/null differ\n"
+        )
+    # diff --git /dev/null vs non-null Binary files old path
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(
+            "diff --git /dev/null b/img.bin\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_diff,match",
+    [
+        (
+            "diff --git a/a.py b/b.py\nrename from wrong.py\nrename to b.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\nrename from a.py\nrename to wrong.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ncopy from wrong.py\ncopy to b.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ncopy from a.py\ncopy to wrong.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\nnew file mode 100644\nrename from a.py\nrename to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ndeleted file mode 100644\nrename from a.py\nrename to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.py b/b.py\nnew file mode 100644\ncopy from a.py\ncopy to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ndeleted file mode 100644\ncopy from a.py\ncopy to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.bin b/a.bin\nGIT binary patch\nliteral 0\nBinary files a/a.bin and b/a.bin differ\n",
+            "Unexpected 'Binary files' marker inside GIT binary patch",
+        ),
+    ],
+)
+def test_parse_rejects_remaining_header_cross_check_gaps(
+    bad_diff: str, match: str
+) -> None:
+    with pytest.raises(DiffParseError, match=match):
+        parse_unified_diff(bad_diff)
+
+
+@pytest.mark.parametrize(
+    "header_line",
+    [
+        "rename from old.py\nrename from old2.py\nrename to new.py\n",
+        "rename from old.py\nrename to new.py\nrename to new2.py\n",
+        "copy from src.py\ncopy from src2.py\ncopy to dst.py\n",
+        "copy from src.py\ncopy to dst.py\ncopy to dst2.py\n",
+    ],
+)
+def test_parse_rejects_duplicate_rename_and_copy_headers(header_line: str) -> None:
+    bad_diff = f"diff --git a/old.py b/new.py\n{header_line}"
+    with pytest.raises(DiffParseError, match="Duplicate"):
+        parse_unified_diff(bad_diff)
+
+
+@pytest.mark.parametrize(
+    "valid_path",
+    [
+        "foo:bar.py",
+        "pkg:module.py",
+        "dir/sub:name.txt",
+        "foo:bar:baz.py",
+    ],
+)
+def test_validate_diff_path_allows_posix_colons(valid_path: str) -> None:
+    assert validate_diff_path(valid_path) == valid_path
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "C:relative.py",
+        "a:b:c.py",
+        "D:/abs.py",
+        "file:///etc/passwd",
+        "https://example.com/script.py",
+        "custom+proto://host/path",
+    ],
+)
+def test_validate_diff_path_still_rejects_drives_and_schemes(bad_path: str) -> None:
+    with pytest.raises(DiffParseError):
+        validate_diff_path(bad_path)

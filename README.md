@@ -20,18 +20,19 @@
 
 ---
 
-## Status: Slices 0, 1 & 3 (Foundation, Hunk Attribution & Gate Report)
+## Status: Slices 0, 1, 2 & 3 (Foundation, Hunk Attribution, Severity Policy & Gate Report)
 
-This repository implements **Slices 0, 1, and 3** of `koality-diff-gate` (completing the core POC bar: a real diff with pre-existing vs introduced findings producing a blocking verdict and exit code):
+This repository implements **Slices 0, 1, 2, and 3** of `koality-diff-gate` (completing the core POC bar plus versioned severity policy configuration):
 
 - **Unified-diff parser** (`src/diff_gate/diff_parser.py`): parses git-formatted (`diff --git`) and standalone (`---` / `+++`) unified diffs, hunk headers (`@@ -a,b +c,d @@`) with exact line-count checks, coalesced `added_ranges` and `removed_ranges`, add/delete via `/dev/null`, rename and copy detection (`rename from`/`rename to`, `copy from`/`copy to`, `similarity index`, rejecting duplicate rename/copy headers), binary file markers (cross-checked against `diff --git` and rename/copy headers, handling filenames containing `" and "`), C-quoted paths, and strict path traversal rejection (null bytes, control characters, `..`, UNC/network paths, absolute paths, Windows drive letters, URI schemes matching `scheme://`). Top-level POSIX filenames containing colons (e.g. `foo:bar.py`) are supported.
 - **Envelope v0 reader** (`src/diff_gate/envelope.py`): vendors the frozen `findings-envelope-v0.schema.json` (see [schemas/PROVENANCE.md](schemas/PROVENANCE.md)), parses JSON strictly per RFC 8259 (rejects `NaN`, `Infinity`, `-Infinity`, duplicate object keys, unpaired UTF-16 surrogates, nesting deeper than `MAX_JSON_DEPTH = 64`, and catches `RecursionError`), validates against JSON Schema Draft 2020-12 with strict end-of-string matching (no trailing `\n`/`\r`), RFC 3339 UTC calendar checks, and `end_line >= start_line` when both are present.
 - **Hunk attribution engine** (`src/diff_gate/attribution.py`): maps each finding's post-side line region (`start_line`..`end_line`) onto parsed diff hunks using `added` (default, mirroring reviewdog's `added` filter semantics), `diff_context`, or `file` mode. Classifies every finding as `introduced`, `pre-existing`, or `outside-diff` with a deterministic machine-checkable `reason` code. Fails closed: ambiguous findings (missing line, unsafe path, invalid region, binary file, duplicate diff entry, unmatched line in an added file) classify as `introduced` with `reason` prefixed `ambiguous_`. See [docs/attribution.md](docs/attribution.md) for the full decision table.
-- **Deterministic gate report engine** (`src/diff_gate/gate.py`): evaluates attribution results against the effective blocking threshold (`--fail-on critical|high|medium|low|info`, default `high`). Pre-existing and outside-diff findings **never** block (even `critical`); introduced findings (including fail-closed `ambiguous_*`) at or above threshold **always** block (`verdict: "fail"`, exit code `1`). Emits `gate_report_version: "0"`, `policy_digest` (SHA-256 of compact canonical effective policy), `diff_summary`, `summary`, and totally sorted `findings` annotated with `blocking` and `gate_reason`.
+- **Versioned severity policy loader** (`src/diff_gate/policy.py`): validates JSON policy files against Draft 2020-12 [`schemas/policy-v1.schema.json`](schemas/policy-v1.schema.json) with strict RFC 8259 JSON parsing (rejects UTF-8 BOM, duplicate keys, `NaN`/`Infinity`, unpaired surrogates, nesting depth > 64, and control characters in rule IDs/reasons), strict ASCII `\A...\Z` SemVer checking on `policy_version` (`major == 1` and `minor <= 0` against engine version `1.0.0`), symlink/NTFS junction/reparse-point rejection on policy paths (Python 3.11+ compatible), regular-file + 1 MiB size checks, and canonical compact SHA-256 `policy_digest`. Ships pinned example [`policies/default-policy.json`](policies/default-policy.json).
+- **Deterministic gate report engine** (`src/diff_gate/gate.py`): evaluates attribution results against either a versioned `--policy <path>` file (blocking threshold, attribution mode, and per-rule `severity`/`action` overrides) or inline `--fail-on critical|high|medium|low|info` (default `high`). Pre-existing and outside-diff findings **never** block (even `critical` or with `action: "block"`); introduced findings (including fail-closed `ambiguous_*`) at or above threshold (or `action: "block"`) **always** block (`verdict: "fail"`, exit code `1`). Emits `gate_report_version: "0"`, `policy_digest` (plus `policy_version`, `effective_severity`, and `policy_override` when `--policy` is supplied), `diff_summary`, `summary`, and totally sorted `findings` annotated with `blocking` and `gate_reason`.
 - **`koality-diff-gate` CLI** (`src/diff_gate/cli.py`): `load` echoes parsed diff + validated envelope canonically; `attribute` emits deterministic hunk attribution JSON; `gate` emits the deterministic gate report JSON and returns the full CI exit-code matrix (`0/1/2/3/4`).
 - **Offline & deterministic**: pure Python, no LLM calls, no network calls, byte-identical LF UTF-8 output for identical inputs.
 
-Versioned severity policy configuration (`policy_version` file loader), GitHub Action packaging, multi-language line-mapping edge cases, and v1.0 release are **not implemented yet** — see [Roadmap](#roadmap) below.
+GitHub Action packaging, multi-language line-mapping edge cases, and v1.0 release are **not implemented yet** — see [Roadmap](#roadmap) below.
 
 ## Install
 
@@ -48,6 +49,9 @@ python -m pip install -e ".[dev]"
 ```bash
 # Headline demo: blocks on introduced high finding (exit 1); pre-existing critical never blocks
 koality-diff-gate gate --diff tests/fixtures/demo_pr.diff --envelope tests/fixtures/demo_envelope.json
+
+# Gate using the pinned versioned severity policy file (mutually exclusive with --fail-on / --mode)
+koality-diff-gate gate --diff tests/fixtures/demo_pr.diff --envelope tests/fixtures/demo_envelope.json --policy policies/default-policy.json
 
 # Same demo at --fail-on critical: passes (exit 0) even with a pre-existing critical finding
 koality-diff-gate gate --diff tests/fixtures/demo_pr.diff --envelope tests/fixtures/demo_envelope.json --fail-on critical
@@ -80,7 +84,7 @@ koality-diff-gate --version
 | --- | --- |
 | `0` | Pass / success (no blocking findings) |
 | `1` | Fail (`gate` only: at least one blocking introduced finding at or above `--fail-on`) |
-| `2` | Config / CLI usage error (bad CLI args, invalid `--fail-on`/`--mode`, both `--diff` and `--envelope` set to `-`; missing file for legacy `load`/`attribute`) |
+| `2` | Config / CLI usage error (bad CLI args, invalid `--fail-on`/`--mode`, invalid/incompatible/unsafe `--policy`, combining `--policy` with `--fail-on`/`--mode`, multiple inputs set to `-`; missing file for legacy `load`/`attribute`) |
 | `3` | Input error (malformed diff syntax, hunk mismatch, traversal/unsafe path, non-RFC-8259 JSON, excessive nesting, schema violation, `end_line < start_line`, non-UTF-8; missing file for `gate`) |
 | `4` | Internal unexpected error |
 
@@ -102,7 +106,7 @@ pytest tests
 | --- | --- | --- |
 | Slice 0 | Unified-diff parser, vendored envelope v0 reader/validator, `koality-diff-gate load` CLI, golden & adversarial tests | **Implemented** |
 | Slice 1 | Hunk attribution (`introduced` / `pre-existing` / `outside-diff`) with documented [decision table](docs/attribution.md) and `attribute` CLI | **Implemented** |
-| Slice 2 | Versioned severity policy config (`policy_version`) and overrides | Planned |
+| Slice 2 | Versioned severity policy config (`policy_version`, schema validation, per-rule overrides) | **Implemented** |
 | Slice 3 | Gate report JSON (`gate_report_version: "0"`, `policy_digest`, `diff_summary`) + `gate` CLI command with exit codes `0/1/2/3/4` | **Implemented** |
 | Slice 4 | GitHub Action (`action.yml`) + published container image | Planned |
 | Slice 5 | Multi-language line-mapping edge cases and moved-code handling | Planned |

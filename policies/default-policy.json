@@ -1,0 +1,7 @@
+{
+  "fail_closed": true,
+  "fail_on": "high",
+  "mode": "added",
+  "policy_version": "1.0.0",
+  "rule_overrides": {}
+}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.resources
 import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,14 @@ class EnvelopeError(ValueError):
 def _reject_json_constant(token: str) -> Any:
     """Reject non-RFC-8259 JSON constants (NaN, Infinity, -Infinity)."""
     raise ValueError(f"Non-standard JSON constant not allowed: {token!r}")
+
+
+def _reject_non_finite_float(token: str) -> float:
+    """Parse a JSON float while rejecting overflow to non-finite values (e.g. 1e999)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float not allowed: {token!r}")
+    return value
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -102,6 +111,7 @@ def strict_json_loads(text: str) -> Any:
         parsed = json.loads(
             text,
             parse_constant=_reject_json_constant,
+            parse_float=_reject_non_finite_float,
             object_pairs_hook=_reject_duplicate_keys,
         )
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:

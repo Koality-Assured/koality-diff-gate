@@ -88,7 +88,7 @@
             "warn",
             "ignore"
           ],
-          "description": "Override the gate action for an introduced finding matching this rule_id. Pre-existing and outside-diff findings never block regardless of action."
+          "description": "Override the gate action for an introduced finding matching this rule_id. Takes precedence over both the override's severity and fail_on. Pre-existing and outside-diff findings never block regardless of action."
         },
         "reason": {
           "type": "string",

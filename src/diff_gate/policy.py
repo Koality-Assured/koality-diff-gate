@@ -20,6 +20,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +90,16 @@ def parse_semver(version: str) -> tuple[int, int, int]:
             f"Invalid policy_version {version!r}; expected strict ASCII MAJOR.MINOR.PATCH"
         )
     major_s, minor_s, patch_s = version.split(".")
-    return int(major_s), int(minor_s), int(patch_s)
+    if any(len(part) > 18 for part in (major_s, minor_s, patch_s)):
+        raise PolicyError(
+            f"Invalid policy_version {version!r}; numeric component exceeds 18 digits"
+        )
+    try:
+        return int(major_s), int(minor_s), int(patch_s)
+    except ValueError as exc:
+        raise PolicyError(
+            f"Invalid policy_version {version!r}; could not parse numeric components"
+        ) from exc
 
 
 def check_policy_version_compatible(version: str) -> tuple[int, int, int]:
@@ -113,9 +123,9 @@ def check_policy_version_compatible(version: str) -> tuple[int, int, int]:
     return major, minor, patch
 
 
-def _has_control_chars(value: str) -> bool:
-    """Return True if ``value`` contains ASCII control characters (0x00-0x1F, 0x7F)."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+def _has_forbidden_chars(value: str) -> bool:
+    """Return True if ``value`` contains Unicode ``Cc`` (C0/C1/DEL) or ``Cf`` (BiDi/ZWSP) chars."""
+    return any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value)
 
 
 def validate_policy(
@@ -148,9 +158,13 @@ def validate_policy(
                     errors.append(
                         f"rule_overrides.{rule_id!r}: rule_id must not be blank"
                     )
-                elif _has_control_chars(rule_id):
+                elif rule_id != rule_id.strip():
                     errors.append(
-                        f"rule_overrides.{rule_id!r}: rule_id must not contain control characters"
+                        f"rule_overrides.{rule_id!r}: rule_id must not have leading or trailing whitespace"
+                    )
+                elif _has_forbidden_chars(rule_id):
+                    errors.append(
+                        f"rule_overrides.{rule_id!r}: rule_id must not contain control or format characters"
                     )
                 if isinstance(override, dict):
                     reason = override.get("reason")
@@ -159,9 +173,9 @@ def validate_policy(
                             errors.append(
                                 f"rule_overrides.{rule_id}.reason: must not be blank"
                             )
-                        elif _has_control_chars(reason):
+                        elif _has_forbidden_chars(reason):
                             errors.append(
-                                f"rule_overrides.{rule_id}.reason: must not contain control characters"
+                                f"rule_overrides.{rule_id}.reason: must not contain control or format characters"
                             )
 
     return sorted(errors)
@@ -254,6 +268,27 @@ def _is_reparse_point_or_symlink(path: Path, st: os.stat_result) -> bool:
     return False
 
 
+def _expand_prefixes(base: Path, tail: tuple[str, ...]) -> list[Path]:
+    """Return every progressive path prefix from the root of ``base`` through ``tail``."""
+    base_parts = base.parts
+    if not base_parts:
+        raise PolicyError(f"Invalid base path: {base!r}")
+
+    current = Path(base_parts[0])
+    prefixes: list[Path] = [current]
+    for part in base_parts[1:]:
+        if part == ".":
+            continue
+        current = current / part
+        prefixes.append(current)
+    for part in tail:
+        if part == ".":
+            continue
+        current = current / part
+        prefixes.append(current)
+    return prefixes
+
+
 def _assert_safe_policy_path(path_arg: str) -> tuple[Path, os.stat_result]:
     """Verify ``path_arg`` is a regular file with no symlink/junction components."""
     if not path_arg or "\x00" in path_arg:
@@ -265,19 +300,19 @@ def _assert_safe_policy_path(path_arg: str) -> tuple[Path, os.stat_result]:
         raise PolicyError(f"Invalid policy path: {path_arg!r}")
 
     if raw_path.is_absolute():
-        current = Path(parts[0])
-        rest = parts[1:]
+        prefixes = _expand_prefixes(Path(parts[0]), parts[1:])
+    elif raw_path.drive:
+        # Windows drive-relative path (e.g. "C:policy.json" or "C:sub\\..\\p.json"):
+        # anchor at that drive's cwd via abspath(drive) without collapsing user ".." segments.
+        drive_cwd = Path(os.path.abspath(raw_path.drive))
+        prefixes = _expand_prefixes(drive_cwd, parts[1:])
+    elif raw_path.root:
+        # Windows root-relative path without drive letter (e.g. "\\dir\\policy.json").
+        root_anchor = Path(os.path.abspath(raw_path.root)).anchor
+        prefixes = _expand_prefixes(Path(root_anchor), parts[1:])
     else:
-        current = Path.cwd()
-        rest = parts
-
-    # Inspect the starting root (drive or cwd) first, then every progressive component.
-    prefixes: list[Path] = [current]
-    for part in rest:
-        if part == ".":
-            continue
-        current = current / part
-        prefixes.append(current)
+        # Plain relative path: check every ancestor of cwd as well as user components.
+        prefixes = _expand_prefixes(Path.cwd(), parts)
 
     last_stat: os.stat_result | None = None
     for candidate in prefixes:
@@ -308,7 +343,15 @@ def _assert_safe_policy_path(path_arg: str) -> tuple[Path, os.stat_result]:
 def load_policy_file(path_arg: str) -> dict[str, Any]:
     """Safely read, validate, and normalize a policy JSON file from disk."""
     path, lstat_result = _assert_safe_policy_path(path_arg)
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # O_NONBLOCK prevents blocking on FIFOs on POSIX prior to fstat S_ISREG validation.
+    # O_NOFOLLOW is unavailable on Windows, where _assert_safe_policy_path plus the
+    # post-open (st_dev, st_ino) check below guard against symlink/junction swaps.
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError as exc:

@@ -182,6 +182,8 @@ def test_compatible_policy_versions_accepted(version: str) -> None:
         " 1.0.0",
         "1.0.0 ",
         "\u0661.\u0660.\u0660",  # Arabic-Indic digits (must fail ASCII [0-9])
+        "1.0." + "9" * 5000,  # Exceeds Python int_max_str_digits (must not exit 4)
+        "9" * 25 + ".0.0",
     ],
 )
 def test_incompatible_or_malformed_policy_versions_rejected(bad_version: str) -> None:
@@ -222,15 +224,25 @@ def test_incompatible_or_malformed_policy_versions_rejected(bad_version: str) ->
         # Invalid override action / severity
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"action":"allow"}}}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"severity":"severe"}}}',
-        # Blank rule_id / control chars in rule_id or reason
+        # Blank rule_id / leading-trailing whitespace / C0-C1-Cf chars in rule_id or reason
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"   ":{"action":"warn"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{" R1":{"action":"warn"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1 ":{"action":"warn"}}}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1\\n":{"action":"warn"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1\\u0085":{"action":"warn"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1\\u202e":{"action":"warn"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1\\u200b":{"action":"warn"}}}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"action":"warn","reason":"bad\\u001b[31m"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"action":"warn","reason":"bad\\u009b[31m"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"action":"warn","reason":"bad\\u202e"}}}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"action":"warn","reason":"bad\\u200b"}}}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"action":"warn","reason":"   "}}}',
         # Strict RFC 8259 JSON violations
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","mode":"file"}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","x":NaN}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","x":Infinity}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","x":1e999}',
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added","x":-1e999}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added","rule_overrides":{"R1":{"action":"warn","reason":"\\uD800"}}}',
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added",}',
         # Deeply nested JSON
@@ -261,11 +273,19 @@ def test_policy_file_rejects_directory_null_byte_and_missing(tmp_path: Path) -> 
         load_policy_file(str(tmp_path / "bad\x00name.json"))
 
 
-def test_policy_file_rejects_ntfs_junction_or_symlink(tmp_path: Path) -> None:
+def test_policy_file_rejects_ntfs_junction_or_symlink(
+    tmp_path: Path, monkeypatch
+) -> None:
     real_dir = tmp_path / "real_dir"
-    real_dir.mkdir()
+    sub_dir = real_dir / "sub"
+    sub_dir.mkdir(parents=True)
     real_policy = real_dir / "policy.json"
     real_policy.write_text(
+        '{"policy_version":"1.0.0","fail_on":"high","mode":"added"}\n',
+        encoding="utf-8",
+    )
+    sub_policy = sub_dir / "p.json"
+    sub_policy.write_text(
         '{"policy_version":"1.0.0","fail_on":"high","mode":"added"}\n',
         encoding="utf-8",
     )
@@ -295,6 +315,15 @@ def test_policy_file_rejects_ntfs_junction_or_symlink(tmp_path: Path) -> None:
                 )
                 == EXIT_USAGE_ERROR
             )
+            # Relative and drive-relative paths from inside a junction ancestor must also be rejected.
+            monkeypatch.chdir(junction / "sub")
+            with pytest.raises(PolicyError, match="junction|symlink"):
+                load_policy_file("p.json")
+            drive = Path(junction).drive
+            if drive:
+                with pytest.raises(PolicyError, match="junction|symlink"):
+                    load_policy_file(f"{drive}p.json")
+            monkeypatch.undo()
         finally:
             os.rmdir(junction)
     else:
@@ -302,6 +331,12 @@ def test_policy_file_rejects_ntfs_junction_or_symlink(tmp_path: Path) -> None:
         sym_file.symlink_to(real_policy)
         with pytest.raises(PolicyError, match="symlink|junction"):
             load_policy_file(str(sym_file))
+        sym_dir = tmp_path / "sym_dir"
+        sym_dir.symlink_to(real_dir)
+        monkeypatch.chdir(sym_dir / "sub")
+        with pytest.raises(PolicyError, match="symlink|junction"):
+            load_policy_file("p.json")
+        monkeypatch.undo()
 
 
 def test_policy_file_rejects_symlinked_file_when_supported(tmp_path: Path) -> None:
@@ -355,7 +390,7 @@ def test_rule_overrides_severity_and_action_semantics() -> None:
                 rule_id="DOWNGRADE-RULE",
                 severity="high",
             ),
-            # Introduced low forced to block via action="block".
+            # Introduced low forced to block via action="block" (action > severity).
             _make_finding(
                 "src/service.py",
                 6,
@@ -371,7 +406,7 @@ def test_rule_overrides_severity_and_action_semantics() -> None:
                 rule_id="WARN-RULE",
                 severity="critical",
             ),
-            # Introduced critical ignored via action="ignore".
+            # Introduced critical ignored via action="ignore" (action > severity).
             _make_finding(
                 "src/service.py",
                 6,
@@ -400,9 +435,9 @@ def test_rule_overrides_severity_and_action_semantics() -> None:
                     "OUT-RULE": {"severity": "critical", "action": "block"},
                     "UPGRADE-RULE": {"severity": "high"},
                     "DOWNGRADE-RULE": {"severity": "low"},
-                    "FORCE-BLOCK": {"action": "block"},
+                    "FORCE-BLOCK": {"severity": "low", "action": "block"},
                     "WARN-RULE": {"action": "warn", "reason": "Tracked issue"},
-                    "IGNORE-RULE": {"action": "ignore"},
+                    "IGNORE-RULE": {"severity": "critical", "action": "ignore"},
                 },
             }
         )
@@ -439,6 +474,7 @@ def test_rule_overrides_severity_and_action_semantics() -> None:
 
     assert by_rule["FORCE-BLOCK"]["blocking"] is True
     assert by_rule["FORCE-BLOCK"]["gate_reason"] == GATE_REASON_RULE_OVERRIDE_BLOCK
+    assert by_rule["FORCE-BLOCK"]["effective_severity"] == "low"
 
     assert by_rule["WARN-RULE"]["blocking"] is False
     assert by_rule["WARN-RULE"]["gate_reason"] == GATE_REASON_RULE_OVERRIDE_WARN
@@ -449,6 +485,7 @@ def test_rule_overrides_severity_and_action_semantics() -> None:
 
     assert by_rule["IGNORE-RULE"]["blocking"] is False
     assert by_rule["IGNORE-RULE"]["gate_reason"] == GATE_REASON_RULE_OVERRIDE_IGNORE
+    assert by_rule["IGNORE-RULE"]["effective_severity"] == "critical"
 
     assert by_rule["AMBIG-RULE"]["blocking"] is True
     assert by_rule["AMBIG-RULE"]["gate_reason"] == GATE_REASON_AMBIGUOUS_BLOCKING
@@ -467,6 +504,16 @@ def test_evaluate_gate_rejects_invalid_policy_dict() -> None:
             parsed,
             env,
             policy={"policy_version": "2.0.0", "fail_on": "high", "mode": "added"},
+        )
+    with pytest.raises(GateError):
+        evaluate_gate(
+            parsed,
+            env,
+            policy={
+                "policy_version": "1.0." + "9" * 5000,
+                "fail_on": "high",
+                "mode": "added",
+            },
         )
 
 
@@ -646,6 +693,33 @@ def test_cli_gate_policy_error_and_conflict_exit_code_2(tmp_path: Path) -> None:
                 str(env_path),
                 "--policy",
                 str(bad_ver),
+            ]
+        )
+        == EXIT_USAGE_ERROR
+    )
+
+    # Huge SemVer integer -> exit 2 (must never exit 4)
+    huge_ver = tmp_path / "huge_ver.json"
+    huge_ver.write_text(
+        json.dumps(
+            {
+                "policy_version": "1.0." + "9" * 5000,
+                "fail_on": "high",
+                "mode": "added",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "gate",
+                "--diff",
+                str(diff_path),
+                "--envelope",
+                str(env_path),
+                "--policy",
+                str(huge_ver),
             ]
         )
         == EXIT_USAGE_ERROR

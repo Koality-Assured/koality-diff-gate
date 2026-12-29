@@ -27,6 +27,7 @@ from typing import Any, Sequence
 MOVED_LINES_POLICIES: tuple[str, ...] = ("ignore", "flag", "detect")
 DEFAULT_MOVED_LINES = "flag"
 DEFAULT_MOVED_SIMILARITY_THRESHOLD = 1.0
+MIN_SIMILARITY_THRESHOLD = 0.80
 
 GENERATED_FILES_POLICIES: tuple[str, ...] = ("flag", "exclude")
 DEFAULT_GENERATED_FILES = "flag"
@@ -62,9 +63,30 @@ MAX_FUZZY_LINE_LENGTH = 512
 MAX_TOTAL_EXACT_LINES = 50_000
 MAX_PATTERN_LENGTH = 256
 MAX_GENERATED_PATTERNS = 128
+MAX_GLOB_PATH_LENGTH = 4096
+MAX_GLOB_DP_STEPS = 50_000
 
+_FORBIDDEN_CHAR_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+_WINDOWS_DRIVE_RE = re.compile(r"\A[A-Za-z]:", re.ASCII)
+_URI_SCHEME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*://", re.ASCII)
 _THRESHOLD_NUMBER_RE = re.compile(
     r"\A[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z",
+    re.ASCII,
+)
+# Critical logical, comparison, numeric-mode, and security/policy tokens that must
+# remain identical across fuzzy moved-code matches so inversions never suppress findings.
+_SECURITY_TOKEN_RE = re.compile(
+    r"===|!==|==|!=|<=|>=|&&|\|\||[<>!]"
+    r"|(?<![A-Za-z0-9_])0[oOxXbB][0-9A-Fa-f_]+(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])[0-9]+(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])(?:"
+    r"True|False|TRUE|FALSE|true|false"
+    r"|None|NONE|none|null|NULL|nil|NIL"
+    r"|not|and|or"
+    r"|allow|deny|permit|forbid|accept|reject|bypass|enforce|skip"
+    r"|enable|disable|enabled|disabled|insecure|secure|strict|permissive"
+    r"|admin|root|public|private"
+    r")(?![A-Za-z0-9_])",
     re.ASCII,
 )
 
@@ -104,32 +126,36 @@ def validate_binary_files_policy(policy: object) -> str:
 
 
 def validate_similarity_threshold(threshold: object) -> float:
-    """Validate a finite similarity threshold in ``(0.0, 1.0]`` (rejecting bool)."""
+    """Validate a finite similarity threshold in ``[0.80, 1.0]`` (rejecting bool)."""
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
         raise LineMappingError(
-            f"Invalid moved similarity threshold {threshold!r}; expected a number in (0.0, 1.0]"
+            f"Invalid moved similarity threshold {threshold!r}; "
+            f"expected a number in [{MIN_SIMILARITY_THRESHOLD:.2f}, 1.0]"
         )
     value = float(threshold)
-    if not math.isfinite(value) or value <= 0.0 or value > 1.0:
+    if not math.isfinite(value) or value < MIN_SIMILARITY_THRESHOLD or value > 1.0:
         raise LineMappingError(
-            f"Invalid moved similarity threshold {threshold!r}; expected a finite value in (0.0, 1.0]"
+            f"Invalid moved similarity threshold {threshold!r}; "
+            f"expected a finite value in [{MIN_SIMILARITY_THRESHOLD:.2f}, 1.0]"
         )
     return value
 
 
 def parse_similarity_threshold_arg(raw: str) -> float:
-    """Parse a CLI string into a validated finite threshold in ``(0.0, 1.0]``."""
+    """Parse a CLI string into a validated finite threshold in ``[0.80, 1.0]``."""
     if not isinstance(raw, str):
         raise LineMappingError(
-            f"Invalid moved similarity threshold {raw!r}; expected a number in (0.0, 1.0]"
+            f"Invalid moved similarity threshold {raw!r}; "
+            f"expected a number in [{MIN_SIMILARITY_THRESHOLD:.2f}, 1.0]"
         )
-    if any(unicodedata.category(ch) in ("Cc", "Cf") for ch in raw):
+    if any(unicodedata.category(ch) in _FORBIDDEN_CHAR_CATEGORIES for ch in raw):
         raise LineMappingError(
             f"Invalid moved similarity threshold {raw!r}; control characters not allowed"
         )
     if not raw or len(raw) > 32 or _THRESHOLD_NUMBER_RE.match(raw) is None:
         raise LineMappingError(
-            f"Invalid moved similarity threshold {raw!r}; expected ASCII decimal in (0.0, 1.0]"
+            f"Invalid moved similarity threshold {raw!r}; "
+            f"expected ASCII decimal in [{MIN_SIMILARITY_THRESHOLD:.2f}, 1.0]"
         )
     try:
         value = float(raw)
@@ -150,9 +176,11 @@ def validate_generated_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
     for raw in patterns:
         if not isinstance(raw, str):
             raise LineMappingError(f"Generated-file pattern must be a string: {raw!r}")
-        if "\x00" in raw or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in raw):
+        if "\x00" in raw or any(
+            unicodedata.category(ch) in _FORBIDDEN_CHAR_CATEGORIES for ch in raw
+        ):
             raise LineMappingError(
-                f"Generated-file pattern contains control/format characters: {raw!r}"
+                f"Generated-file pattern contains control/format/surrogate characters: {raw!r}"
             )
         if not raw.strip():
             raise LineMappingError("Generated-file pattern must not be blank")
@@ -170,19 +198,45 @@ def validate_generated_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
             )
         if raw.startswith("/"):
             raise LineMappingError(f"Absolute generated-file pattern rejected: {raw!r}")
-        if any(seg == ".." for seg in raw.split("/")):
+        if raw.endswith("/"):
             raise LineMappingError(
-                f"Path traversal ('..') rejected in generated-file pattern: {raw!r}"
+                f"Trailing slash rejected in generated-file pattern: {raw!r}"
             )
+        if _WINDOWS_DRIVE_RE.match(raw):
+            raise LineMappingError(
+                f"Windows drive prefix rejected in generated-file pattern: {raw!r}"
+            )
+        if _URI_SCHEME_RE.match(raw):
+            raise LineMappingError(
+                f"URI scheme rejected in generated-file pattern: {raw!r}"
+            )
+        for seg in raw.split("/"):
+            if seg == "":
+                raise LineMappingError(
+                    f"Empty path segment rejected in generated-file pattern: {raw!r}"
+                )
+            if seg == ".":
+                raise LineMappingError(
+                    f"Dot ('.') segment rejected in generated-file pattern: {raw!r}"
+                )
+            if seg == "..":
+                raise LineMappingError(
+                    f"Path traversal ('..') rejected in generated-file pattern: {raw!r}"
+                )
         validated.append(raw)
     return tuple(validated)
 
 
-def _match_segment(pattern: str, segment: str) -> bool:
-    """Match a single POSIX path segment against a glob using non-backtracking DP.
+def _match_segment(
+    pattern: str,
+    segment: str,
+    budget: list[int],
+) -> bool:
+    """Match a single POSIX path segment against a glob using bounded DP.
 
     Supports ``*`` (zero or more non-``/`` chars) and ``?`` (exactly one char).
-    Runs strictly in ``O(len(pattern) * len(segment))`` with zero regex use.
+    Prunes via literal length, tracks ``budget[0]`` DP steps, and fails closed
+    (returns ``False``) if the budget is exhausted.
     """
     n = len(segment)
     # Collapse consecutive '*' to minimize state work.
@@ -194,9 +248,24 @@ def _match_segment(pattern: str, segment: str) -> bool:
             collapsed.append(ch)
         pattern = "".join(collapsed)
 
+    if "*" not in pattern:
+        if len(pattern) != n:
+            return False
+        budget[0] -= n
+        if budget[0] < 0:
+            return False
+        return all(p_ch == "?" or p_ch == s_ch for p_ch, s_ch in zip(pattern, segment))
+
+    min_len = sum(1 for ch in pattern if ch != "*")
+    if n < min_len:
+        return False
+
     dp = [False] * (n + 1)
     dp[0] = True
     for p_ch in pattern:
+        budget[0] -= n
+        if budget[0] < 0:
+            return False
         if p_ch == "*":
             for j in range(1, n + 1):
                 dp[j] = dp[j] or dp[j - 1]
@@ -212,31 +281,64 @@ def _match_segment(pattern: str, segment: str) -> bool:
 def match_glob_path(pattern: str, path: str) -> bool:
     """Match a canonical relative POSIX ``path`` against a POSIX glob ``pattern``.
 
-    Supports ``**`` matching zero or more directory segments, ``*`` matching
-    within a single segment, and ``?`` matching a single non-``/`` character.
-    Guaranteed non-backtracking (polynomial worst-case, zero ReDoS).
+    Case-sensitive POSIX semantics. Supports ``**`` matching zero or more
+    directory segments (a trailing ``/**`` requires at least one segment so
+    ``**/build/**`` never matches a bare root file named ``build``), ``*``
+    matching within a single segment, and ``?`` matching one non-``/`` char.
+    Guaranteed non-backtracking and step-bounded (fails closed on overflow).
     """
-    if not pattern or not path:
+    if not pattern or not path or len(path) > MAX_GLOB_PATH_LENGTH:
         return False
     p_segs = pattern.split("/")
     t_segs = path.split("/")
     pm = len(p_segs)
     tn = len(t_segs)
 
+    has_globstar = any(s == "**" for s in p_segs)
+    if not has_globstar and pm != tn:
+        return False
+    min_segs = sum(1 for s in p_segs if s != "**")
+    if p_segs[-1] == "**":
+        min_segs += 1
+    if tn < min_segs:
+        return False
+
+    budget = [MAX_GLOB_DP_STEPS]
     dp = [False] * (tn + 1)
     dp[0] = True
     for i in range(pm):
         p_seg = p_segs[i]
         if p_seg == "**":
-            for j in range(1, tn + 1):
-                dp[j] = dp[j] or dp[j - 1]
+            if i == pm - 1:
+                # Trailing '/**' must match at least one path segment inside the directory.
+                new_dp = [False] * (tn + 1)
+                for j in range(1, tn + 1):
+                    new_dp[j] = dp[j - 1] or new_dp[j - 1]
+                dp = new_dp
+            else:
+                for j in range(1, tn + 1):
+                    dp[j] = dp[j] or dp[j - 1]
         else:
             new_dp = [False] * (tn + 1)
             for j in range(1, tn + 1):
-                if dp[j - 1] and _match_segment(p_seg, t_segs[j - 1]):
+                if dp[j - 1] and _match_segment(p_seg, t_segs[j - 1], budget):
+                    if budget[0] < 0:
+                        return False
                     new_dp[j] = True
+                if budget[0] < 0:
+                    return False
             dp = new_dp
     return dp[tn]
+
+
+def extract_security_tokens(text: str) -> tuple[str, ...]:
+    """Extract ordered security/logic tokens whose change must block fuzzy matching."""
+    return tuple(m.group(0) for m in _SECURITY_TOKEN_RE.finditer(text))
+
+
+def preserves_security_tokens(removed_norm: str, added_norm: str) -> bool:
+    """Return True iff critical security/logic tokens are identical in both lines."""
+    return extract_security_tokens(removed_norm) == extract_security_tokens(added_norm)
 
 
 def is_generated_path(
@@ -310,49 +412,64 @@ def _extract_hunk_lines(
     """Collect eligible ``(path, line, normalized_text)`` removed and added lines.
 
     Binary files are always excluded safely. Generated files are excluded from
-    moved-code matching when ``generated_files == "exclude"``.
+    moved-code matching when ``generated_files == "exclude"`` (memoized per
+    canonical path). Files and hunks are traversed in canonical ``(path, line)``
+    order so truncation is strictly independent of diff file/hunk ordering.
     """
     removed: list[tuple[str, int, str]] = []
     added: list[tuple[str, int, str]] = []
     skipped_exact = 0
+    gen_cache: dict[str, bool] = {}
 
-    for entry in parsed_diff.get("files", ()):
-        if entry.get("is_binary"):
-            continue
+    def _is_gen(path: str) -> bool:
+        if path not in gen_cache:
+            gen_cache[path] = is_generated_path(path, generated_patterns)
+        return gen_cache[path]
+
+    non_binary = [
+        entry for entry in parsed_diff.get("files", ()) if not entry.get("is_binary")
+    ]
+
+    # Traverse removed lines strictly ordered by (old_path, line).
+    for entry in sorted(non_binary, key=lambda e: e.get("old_path") or ""):
         old_path = entry.get("old_path")
-        new_path = entry.get("new_path")
-
-        skip_old = (
-            generated_files == "exclude"
-            and old_path is not None
-            and is_generated_path(old_path, generated_patterns)
-        )
-        skip_new = (
-            generated_files == "exclude"
-            and new_path is not None
-            and is_generated_path(new_path, generated_patterns)
-        )
-
+        if old_path is None:
+            continue
+        if generated_files == "exclude" and _is_gen(old_path):
+            continue
+        old_items: list[tuple[int, str]] = []
         for hunk in entry.get("hunks", ()):
-            if old_path is not None and not skip_old:
-                for item in hunk.get("removed_lines", ()):
-                    norm = normalize_code_line(item["text"])
-                    if is_eligible_moved_line(norm):
-                        if len(removed) < MAX_TOTAL_EXACT_LINES:
-                            removed.append((old_path, int(item["line"]), norm))
-                        else:
-                            skipped_exact += 1
-            if new_path is not None and not skip_new:
-                for item in hunk.get("added_lines", ()):
-                    norm = normalize_code_line(item["text"])
-                    if is_eligible_moved_line(norm):
-                        if len(added) < MAX_TOTAL_EXACT_LINES:
-                            added.append((new_path, int(item["line"]), norm))
-                        else:
-                            skipped_exact += 1
+            for item in hunk.get("removed_lines", ()):
+                norm = normalize_code_line(item["text"])
+                if is_eligible_moved_line(norm):
+                    old_items.append((int(item["line"]), norm))
+        old_items.sort(key=lambda t: t[0])
+        for line_no, norm in old_items:
+            if len(removed) < MAX_TOTAL_EXACT_LINES:
+                removed.append((old_path, line_no, norm))
+            else:
+                skipped_exact += 1
 
-    removed.sort(key=lambda t: (t[0], t[1]))
-    added.sort(key=lambda t: (t[0], t[1]))
+    # Traverse added lines strictly ordered by (new_path, line).
+    for entry in sorted(non_binary, key=lambda e: e.get("new_path") or ""):
+        new_path = entry.get("new_path")
+        if new_path is None:
+            continue
+        if generated_files == "exclude" and _is_gen(new_path):
+            continue
+        new_items: list[tuple[int, str]] = []
+        for hunk in entry.get("hunks", ()):
+            for item in hunk.get("added_lines", ()):
+                norm = normalize_code_line(item["text"])
+                if is_eligible_moved_line(norm):
+                    new_items.append((int(item["line"]), norm))
+        new_items.sort(key=lambda t: t[0])
+        for line_no, norm in new_items:
+            if len(added) < MAX_TOTAL_EXACT_LINES:
+                added.append((new_path, line_no, norm))
+            else:
+                skipped_exact += 1
+
     return removed, added, skipped_exact
 
 
@@ -438,12 +555,17 @@ def build_line_map(
                 fuzzy_added = fuzzy_added[:MAX_MOVED_CANDIDATE_LINES]
                 fuzzy_truncated = True
 
-            # Precompute n-grams once per candidate line.
+            # Precompute n-grams and security tokens once per candidate line.
             rem_meta = [
-                (r_path, r_line, _char_ngrams(r_norm))
+                (
+                    r_path,
+                    r_line,
+                    _char_ngrams(r_norm),
+                    extract_security_tokens(r_norm),
+                )
                 for r_path, r_line, r_norm in unmatched_removed
             ]
-            rem_totals = [sum(ng.values()) for _, _, ng in rem_meta]
+            rem_totals = [sum(ng.values()) for _, _, ng, _ in rem_meta]
             rem_used = [False] * len(rem_meta)
 
             for a_path, a_line, a_norm in fuzzy_added:
@@ -454,12 +576,16 @@ def build_line_map(
                 a_total = sum(a_ng.values())
                 if a_total == 0:
                     continue
+                a_sec_tokens = extract_security_tokens(a_norm)
 
                 best_idx = -1
                 best_score = -1.0
 
-                for r_idx, (_, _, r_ng) in enumerate(rem_meta):
+                for r_idx, (_, _, r_ng, r_sec_tokens) in enumerate(rem_meta):
                     if rem_used[r_idx]:
+                        continue
+                    # Never match fuzzy lines whose critical security/logic tokens differ.
+                    if r_sec_tokens != a_sec_tokens:
                         continue
                     r_total = rem_totals[r_idx]
                     if r_total == 0:
@@ -479,7 +605,7 @@ def build_line_map(
 
                 if best_idx >= 0:
                     rem_used[best_idx] = True
-                    r_path, r_line, _ = rem_meta[best_idx]
+                    r_path, r_line, _, _ = rem_meta[best_idx]
                     matches[(a_path, a_line)] = {
                         "line": r_line,
                         "match_kind": "fuzzy",
@@ -525,16 +651,23 @@ def resolve_moved_region(
     matched_added_ranges: list[dict[str, int]],
     region_start: int,
     region_end: int,
+    *,
+    suppress_mode: bool = True,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Check whether every overlapping added line in ``[region_start, region_end]`` moved.
 
     Fails closed: returns ``(False, [])`` if any overlapping added line is not
-    matched as moved (or if the overlapping span is empty or huge).
+    matched as moved, if the overlapping span is empty or huge, or (when
+    ``suppress_mode`` is True) if ``exact_truncated`` is set or a fuzzy match
+    is encountered while ``fuzzy_truncated`` is set.
     """
+    if suppress_mode and line_map.get("exact_truncated"):
+        return False, []
     matches: dict[tuple[str, int], dict[str, Any]] = line_map["matches"]
     if not matches:
         return False, []
 
+    fuzzy_truncated = bool(line_map.get("fuzzy_truncated"))
     moved_from: list[dict[str, Any]] = []
     saw_line = False
     for rng in matched_added_ranges:
@@ -547,6 +680,8 @@ def resolve_moved_region(
             saw_line = True
             match = matches.get((canonical_path, line_no))
             if match is None:
+                return False, []
+            if suppress_mode and fuzzy_truncated and match["match_kind"] == "fuzzy":
                 return False, []
             moved_from.append(
                 {

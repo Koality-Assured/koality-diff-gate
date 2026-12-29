@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +31,8 @@ _NETWORK_DOUBLE_SLASH_RE = re.compile(r"\A//", re.ASCII)
 _NO_NEWLINE_MARKER = r"\ No newline at end of file"
 _MAX_HUNK_NUMBER_DIGITS = 9
 _MAX_SIMILARITY_DIGITS = 3
+MAX_DIFF_PATH_LENGTH = 4096
+_FORBIDDEN_PATH_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 
 _C_ESCAPE_MAP = {
     "a": 0x07,
@@ -157,8 +160,19 @@ def validate_diff_path(raw_path: str) -> str:
         raise DiffParseError(f"Diff path must be a string: {raw_path!r}")
     if "\x00" in raw_path:
         raise DiffParseError(f"Diff path contains null byte: {raw_path!r}")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
-        raise DiffParseError(f"Diff path contains control character: {raw_path!r}")
+    if any(
+        ord(ch) < 0x20
+        or ord(ch) == 0x7F
+        or unicodedata.category(ch) in _FORBIDDEN_PATH_CATEGORIES
+        for ch in raw_path
+    ):
+        raise DiffParseError(
+            f"Diff path contains control or forbidden character: {raw_path!r}"
+        )
+    if len(raw_path) > MAX_DIFF_PATH_LENGTH:
+        raise DiffParseError(
+            f"Diff path exceeds maximum length of {MAX_DIFF_PATH_LENGTH} characters"
+        )
 
     stripped = raw_path.strip()
     if not stripped:

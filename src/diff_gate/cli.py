@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import Sequence
 
 from diff_gate import __version__
@@ -38,6 +37,7 @@ from diff_gate.io_safety import (
     SafeIOError,
     safe_read_file_bytes,
     safe_read_stdin_bytes,
+    safe_write_file_bytes,
 )
 from diff_gate.line_mapping import (
     BINARY_FILES_POLICIES,
@@ -87,7 +87,7 @@ def _read_input(path_arg: str, *, max_bytes: int, label: str) -> str:
 
 
 def _write_output(path_arg: str | None, content: str) -> None:
-    """Write deterministic LF UTF-8 text to a file path or stdout."""
+    """Write deterministic LF UTF-8 text to a regular file path or stdout."""
     encoded = content.encode("utf-8")
     if path_arg is None or path_arg == "-":
         if hasattr(sys.stdout, "buffer"):
@@ -96,10 +96,7 @@ def _write_output(path_arg: str | None, content: str) -> None:
         else:
             sys.stdout.write(content)
         return
-    out_path = Path(path_arg)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("wb") as fh:
-        fh.write(encoded)
+    safe_write_file_bytes(path_arg, encoded, label="Output", error_cls=SafeIOError)
 
 
 def _load_diff_and_envelope(
@@ -207,7 +204,7 @@ def _add_line_mapping_args(subparser: argparse.ArgumentParser) -> None:
         dest="moved_similarity_threshold",
         default=str(DEFAULT_MOVED_SIMILARITY_THRESHOLD),
         help=(
-            "Finite similarity threshold in (0.0, 1.0] for moved-code matching "
+            "Finite similarity threshold in [0.80, 1.0] for moved-code matching "
             f"(default: {DEFAULT_MOVED_SIMILARITY_THRESHOLD}; 1.0 requires exact normalized match)."
         ),
     )
@@ -263,7 +260,7 @@ def _emit_json(out_path: str | None, payload: object) -> int:
     except UnicodeEncodeError as exc:
         print(f"error: failed to encode output as UTF-8: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
-    except OSError as exc:
+    except (OSError, SafeIOError) as exc:
         print(f"error: failed to write output: {exc}", file=sys.stderr)
         return EXIT_USAGE_ERROR
 

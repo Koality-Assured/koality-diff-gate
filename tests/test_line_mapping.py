@@ -33,7 +33,12 @@ from diff_gate.cli import (
     EXIT_USAGE_ERROR,
     main,
 )
-from diff_gate.diff_parser import DiffParseError, parse_unified_diff
+from diff_gate.diff_parser import (
+    MAX_DIFF_PATH_LENGTH,
+    DiffParseError,
+    parse_unified_diff,
+    validate_diff_path,
+)
 from diff_gate.gate import (
     VERDICT_FAIL,
     VERDICT_PASS,
@@ -41,7 +46,12 @@ from diff_gate.gate import (
     compute_policy_digest,
     evaluate_gate,
 )
-from diff_gate.io_safety import MAX_DIFF_BYTES, SafeIOError, safe_read_file_bytes
+from diff_gate.io_safety import (
+    MAX_DIFF_BYTES,
+    SafeIOError,
+    safe_read_file_bytes,
+    safe_write_file_bytes,
+)
 from diff_gate.line_mapping import (
     DEFAULT_GENERATED_PATTERNS,
     MAX_FUZZY_COMPARISONS,
@@ -49,13 +59,16 @@ from diff_gate.line_mapping import (
     MAX_GENERATED_PATTERNS,
     MAX_MOVED_CANDIDATE_LINES,
     MAX_PATTERN_LENGTH,
+    MIN_SIMILARITY_THRESHOLD,
     LineMappingError,
     build_line_map,
+    extract_security_tokens,
     is_eligible_moved_line,
     is_generated_path,
     match_glob_path,
     normalize_code_line,
     parse_similarity_threshold_arg,
+    resolve_moved_region,
     trigram_dice_similarity,
     validate_generated_patterns,
     validate_similarity_threshold,
@@ -435,8 +448,127 @@ def test_brace_only_lines_never_suppress_new_code() -> None:
         "+}\n"
     )
     parsed = parse_unified_diff(diff, include_lines=True)
-    lm = build_line_map(parsed, moved_lines="ignore", moved_similarity_threshold=0.5)
+    lm = build_line_map(
+        parsed,
+        moved_lines="ignore",
+        moved_similarity_threshold=MIN_SIMILARITY_THRESHOLD,
+    )
     assert lm["matches"] == {}
+
+
+def test_security_inversions_never_suppressed_by_fuzzy_matching() -> None:
+    cases = [
+        (
+            "resp = requests.get(url, verify=True, timeout=10)",
+            "resp = requests.get(url, verify=False, timeout=10)",
+        ),
+        (
+            "if user_role == expected_admin_role:",
+            "if user_role != expected_admin_role:",
+        ),
+        (
+            "if not is_request_authorized(ctx, token):",
+            "if is_request_authorized(ctx, token):",
+        ),
+        (
+            "subprocess.run(command_args, shell=False, check=True)",
+            "subprocess.run(command_args, shell=True, check=True)",
+        ),
+        (
+            "os.chmod(target_config_path, 0o600)",
+            "os.chmod(target_config_path, 0o777)",
+        ),
+        (
+            'default_access_policy = "deny"',
+            'default_access_policy = "allow"',
+        ),
+        (
+            "if (!isAllowed(session, resource)) { return; }",
+            "if (isAllowed(session, resource)) { return; }",
+        ),
+    ]
+    for old_line, new_line in cases:
+        assert extract_security_tokens(old_line) != extract_security_tokens(new_line)
+        diff = (
+            "diff --git a/src/old.py b/src/old.py\n"
+            "--- a/src/old.py\n"
+            "+++ b/src/old.py\n"
+            "@@ -1,1 +0,0 @@\n"
+            f"-{old_line}\n"
+            "diff --git a/src/new.py b/src/new.py\n"
+            "--- /dev/null\n"
+            "+++ b/src/new.py\n"
+            "@@ -0,0 +1,1 @@\n"
+            f"+{new_line}\n"
+        )
+        parsed = parse_unified_diff(diff, include_lines=True)
+        report = evaluate_gate(
+            parsed,
+            _make_envelope([_make_finding("src/new.py", 1, severity="high")]),
+            moved_lines="ignore",
+            moved_similarity_threshold=0.80,
+        )
+        assert report["verdict"] == VERDICT_FAIL, (
+            f"Bypassed on: {old_line} -> {new_line}"
+        )
+        assert report["findings"][0]["classification"] == CLASSIFICATION_INTRODUCED
+        assert report["findings"][0]["reason"] == REASON_ADDED_LINE_OVERLAP
+
+
+def test_truncation_fails_closed_deterministically() -> None:
+    exact_map = {
+        "exact_truncated": True,
+        "fuzzy_truncated": False,
+        "matches": {
+            ("src/new.py", 1): {
+                "line": 1,
+                "match_kind": "exact",
+                "path": "src/old.py",
+                "similarity": 1.0,
+            }
+        },
+    }
+    assert resolve_moved_region(
+        exact_map, "src/new.py", [{"start": 1, "end": 1}], 1, 1, suppress_mode=True
+    ) == (False, [])
+
+    fuzzy_trunc_map = {
+        "exact_truncated": False,
+        "fuzzy_truncated": True,
+        "matches": {
+            ("src/new.py", 1): {
+                "line": 1,
+                "match_kind": "fuzzy",
+                "path": "src/old.py",
+                "similarity": 0.90,
+            },
+            ("src/new.py", 2): {
+                "line": 2,
+                "match_kind": "exact",
+                "path": "src/old.py",
+                "similarity": 1.0,
+            },
+        },
+    }
+    # Fuzzy match fails closed when fuzzy_truncated=True; exact match still resolves.
+    assert resolve_moved_region(
+        fuzzy_trunc_map,
+        "src/new.py",
+        [{"start": 1, "end": 1}],
+        1,
+        1,
+        suppress_mode=True,
+    ) == (False, [])
+    ok_exact, moved = resolve_moved_region(
+        fuzzy_trunc_map,
+        "src/new.py",
+        [{"start": 2, "end": 2}],
+        2,
+        2,
+        suppress_mode=True,
+    )
+    assert ok_exact is True
+    assert moved[0]["match_kind"] == "exact"
 
 
 def test_huge_hunk_fuzzy_matching_is_deterministically_bounded() -> None:
@@ -462,7 +594,7 @@ def test_huge_hunk_fuzzy_matching_is_deterministically_bounded() -> None:
     )
     parsed = parse_unified_diff(diff, include_lines=True)
     t0 = time.monotonic()
-    lm = build_line_map(parsed, moved_lines="ignore", moved_similarity_threshold=0.7)
+    lm = build_line_map(parsed, moved_lines="ignore", moved_similarity_threshold=0.80)
     elapsed = time.monotonic() - t0
     assert lm["fuzzy_truncated"] is True
     assert lm["fuzzy_comparisons"] <= MAX_FUZZY_COMPARISONS
@@ -523,6 +655,14 @@ def test_glob_matcher_and_generated_pattern_validation() -> None:
     assert is_generated_path("dist/app.min.js", DEFAULT_GENERATED_PATTERNS)
     assert is_generated_path("src/__generated__/schema.ts", DEFAULT_GENERATED_PATTERNS)
     assert is_generated_path("package-lock.json", DEFAULT_GENERATED_PATTERNS)
+    assert is_generated_path("build/app.js", DEFAULT_GENERATED_PATTERNS)
+    assert is_generated_path("packages/web/dist/app.js", DEFAULT_GENERATED_PATTERNS)
+    # Bare root files named 'build' or 'dist' must NOT match '**/build/**' or '**/dist/**'.
+    assert not is_generated_path("build", DEFAULT_GENERATED_PATTERNS)
+    assert not is_generated_path("dist", DEFAULT_GENERATED_PATTERNS)
+    assert not is_generated_path("__generated__", DEFAULT_GENERATED_PATTERNS)
+    # Case-sensitive POSIX glob semantics.
+    assert not is_generated_path("DIST/app.min.JS", DEFAULT_GENERATED_PATTERNS)
     assert not is_generated_path("src/service.py", DEFAULT_GENERATED_PATTERNS)
     assert not is_generated_path("pkg/server/handler.go", DEFAULT_GENERATED_PATTERNS)
 
@@ -531,6 +671,21 @@ def test_glob_matcher_and_generated_pattern_validation() -> None:
     assert not match_glob_path("a*a*a*a*a*a*a*a*a*b", "a" * 80 + "c")
     assert time.monotonic() - t0 < 0.2
 
+    # 128 patterns x max-length single-segment path stays bounded.
+    many_patterns = [f"a*{'b*' * 20}c{i}" for i in range(MAX_GENERATED_PATTERNS)]
+    long_seg = "a" + "b" * (MAX_DIFF_PATH_LENGTH - 1)
+    t1 = time.monotonic()
+    assert not is_generated_path(long_seg, many_patterns)
+    assert time.monotonic() - t1 < 2.0
+
+    # Paths > MAX_DIFF_PATH_LENGTH fail closed in both validate_diff_path and match_glob_path.
+    assert not match_glob_path("**/*.py", "a" * (MAX_DIFF_PATH_LENGTH + 1) + ".py")
+    with pytest.raises(DiffParseError, match="maximum length"):
+        validate_diff_path("a" * (MAX_DIFF_PATH_LENGTH + 1))
+    for bad_diff_path in ["evil\u202e.py", "bad\ud800.py", "line\u2028sep.py"]:
+        with pytest.raises(DiffParseError, match="forbidden"):
+            validate_diff_path(bad_diff_path)
+
     for bad in [
         [""],
         ["   "],
@@ -538,8 +693,15 @@ def test_glob_matcher_and_generated_pattern_validation() -> None:
         ["bad\x00.py"],
         ["bad\n.py"],
         ["bad\u202e.py"],
+        ["bad\ud800.py"],
+        ["bad\u2028.py"],
         ["a\\b.py"],
         ["/abs.py"],
+        ["dir/"],
+        ["a//b.py"],
+        ["./a.py"],
+        ["C:foo.py"],
+        ["https://example.com/a.py"],
         ["../escape.py"],
         ["a" * (MAX_PATTERN_LENGTH + 1)],
         [f"p{i}.py" for i in range(MAX_GENERATED_PATTERNS + 1)],
@@ -551,15 +713,42 @@ def test_glob_matcher_and_generated_pattern_validation() -> None:
 def test_similarity_threshold_and_diff_digit_guards() -> None:
     assert validate_similarity_threshold(1) == 1.0
     assert validate_similarity_threshold(0.85) == 0.85
-    assert parse_similarity_threshold_arg("0.75") == 0.75
+    assert parse_similarity_threshold_arg("0.80") == 0.80
     assert trigram_dice_similarity("", "abc") == 0.0
     assert trigram_dice_similarity("abc", "abc") == 1.0
 
-    for bad in [True, False, 0, 0.0, -0.1, 1.01, float("nan"), float("inf"), "0.5"]:
+    for bad in [
+        True,
+        False,
+        0,
+        0.0,
+        1e-323,
+        0.08,
+        0.5,
+        0.7999,
+        -0.1,
+        1.01,
+        float("nan"),
+        float("inf"),
+        "0.85",
+    ]:
         with pytest.raises(LineMappingError):
             validate_similarity_threshold(bad)
 
-    for bad_str in ["", "nan", "inf", "1e999", "0", "-0.5", "1.5", "0.5\n", "٠.٥"]:
+    for bad_str in [
+        "",
+        "nan",
+        "inf",
+        "1e999",
+        "1e-323",
+        "0.5",
+        "0.799",
+        "0",
+        "-0.5",
+        "1.5",
+        "0.85\n",
+        "٠.٩",
+    ]:
         with pytest.raises(LineMappingError):
             parse_similarity_threshold_arg(bad_str)
 
@@ -614,35 +803,37 @@ def test_cli_custom_generated_patterns_and_policy_combination(tmp_path: Path) ->
         fail_on="high", mode="added"
     )
 
-    # Invalid CLI threshold/pattern return exit 2 (never 1 or 4).
-    assert (
-        main(
-            [
-                "gate",
-                "--diff",
-                str(diff_path),
-                "--envelope",
-                str(env_path),
-                "--moved-similarity-threshold",
-                "nan",
-            ]
+    # Invalid CLI threshold/pattern (including lone surrogate and subnormal threshold) return exit 2.
+    for bad_threshold in ["nan", "1e-323", "0.5"]:
+        assert (
+            main(
+                [
+                    "gate",
+                    "--diff",
+                    str(diff_path),
+                    "--envelope",
+                    str(env_path),
+                    "--moved-similarity-threshold",
+                    bad_threshold,
+                ]
+            )
+            == EXIT_USAGE_ERROR
         )
-        == EXIT_USAGE_ERROR
-    )
-    assert (
-        main(
-            [
-                "gate",
-                "--diff",
-                str(diff_path),
-                "--envelope",
-                str(env_path),
-                "--generated-pattern",
-                "../escape.py",
-            ]
+    for bad_pat in ["../escape.py", "bad\ud800.py", "C:foo.py"]:
+        assert (
+            main(
+                [
+                    "gate",
+                    "--diff",
+                    str(diff_path),
+                    "--envelope",
+                    str(env_path),
+                    "--generated-pattern",
+                    bad_pat,
+                ]
+            )
+            == EXIT_USAGE_ERROR
         )
-        == EXIT_USAGE_ERROR
-    )
 
     with pytest.raises(GateError):
         evaluate_gate(
@@ -661,8 +852,29 @@ def test_io_safety_rejects_control_chars_and_symlink_or_junction(
     real_diff.write_bytes((FIXTURES_S5 / "rename_only.diff").read_bytes())
     env_path = FIXTURES_S5 / "rename_only_envelope.json"
 
-    with pytest.raises(SafeIOError):
-        safe_read_file_bytes("bad\npath.diff", max_bytes=MAX_DIFF_BYTES, label="Diff")
+    bad_paths = [
+        "bad\npath.diff",
+        "evil\u202e.diff",
+        "bad\ud800.diff",
+        "line\u2028sep.diff",
+        "good.diff/",
+        "good.diff\\",
+        r"\\.\pipe\synth",
+        r"\\?\C:\synth.diff",
+        "//./synth.diff",
+        "//?/synth.diff",
+    ]
+    if os.name == "nt":
+        bad_paths.extend(
+            [
+                "good.diff:secret_ads",
+                "good.diff ",
+                "good.diff.",
+            ]
+        )
+    for bad_path in bad_paths:
+        with pytest.raises(SafeIOError):
+            safe_read_file_bytes(bad_path, max_bytes=MAX_DIFF_BYTES, label="Diff")
 
     if os.name == "nt":
         junction = tmp_path / "junc"
@@ -685,6 +897,39 @@ def test_io_safety_rejects_control_chars_and_symlink_or_junction(
                     )
                     == EXIT_INPUT_ERROR
                 )
+                # Win32 lexical-collapse attack via nonexistent dir before '..' into junction.
+                collapsed_attack = str(
+                    tmp_path / "no_such_dir" / ".." / "junc" / "change.diff"
+                )
+                assert (
+                    main(
+                        [
+                            "gate",
+                            "--diff",
+                            collapsed_attack,
+                            "--envelope",
+                            str(env_path),
+                        ]
+                    )
+                    == EXIT_INPUT_ERROR
+                )
+                # Output path through junction must also be rejected (exit 2).
+                assert (
+                    main(
+                        [
+                            "gate",
+                            "--diff",
+                            str(real_diff),
+                            "--envelope",
+                            str(env_path),
+                            "--out",
+                            str(junction / "out.json"),
+                        ]
+                    )
+                    == EXIT_USAGE_ERROR
+                )
+                with pytest.raises(SafeIOError):
+                    safe_write_file_bytes(str(junction / "out.json"), b"{}")
             finally:
                 os.rmdir(junction)
     else:
@@ -693,6 +938,22 @@ def test_io_safety_rejects_control_chars_and_symlink_or_junction(
         assert (
             main(["gate", "--diff", str(sym), "--envelope", str(env_path)])
             == EXIT_INPUT_ERROR
+        )
+        sym_out = tmp_path / "sym_out.json"
+        sym_out.symlink_to(real_diff)
+        assert (
+            main(
+                [
+                    "gate",
+                    "--diff",
+                    str(real_diff),
+                    "--envelope",
+                    str(env_path),
+                    "--out",
+                    str(sym_out),
+                ]
+            )
+            == EXIT_USAGE_ERROR
         )
 
 

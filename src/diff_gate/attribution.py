@@ -181,6 +181,7 @@ def _attribute_single_finding(
     by_old_path: dict[str, list[dict[str, Any]]],
     mode: str,
     line_map: dict[str, Any] | None = None,
+    gen_cache: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Classify one finding according to the authoritative decision table."""
     location = finding.get("location")
@@ -312,21 +313,26 @@ def _attribute_single_finding(
     status = entry.get("status")
 
     # Optional Slice 5 rule: exclude configured generated-file paths safely.
-    if (
-        line_map is not None
-        and line_map["generated_files_policy"] == "exclude"
-        and is_generated_path(canonical_path, line_map["generated_patterns"])
-    ):
-        return _build_result(
-            finding,
-            raw_path=raw_path,
-            canonical_path=canonical_path,
-            start_line=start_line,
-            end_line=end_line,
-            classification=CLASSIFICATION_OUTSIDE_DIFF,
-            reason=REASON_GENERATED_FILE,
-            diff_status=status,
-        )
+    if line_map is not None and line_map["generated_files_policy"] == "exclude":
+        if gen_cache is not None:
+            if canonical_path not in gen_cache:
+                gen_cache[canonical_path] = is_generated_path(
+                    canonical_path, line_map["generated_patterns"]
+                )
+            is_gen = gen_cache[canonical_path]
+        else:
+            is_gen = is_generated_path(canonical_path, line_map["generated_patterns"])
+        if is_gen:
+            return _build_result(
+                finding,
+                raw_path=raw_path,
+                canonical_path=canonical_path,
+                start_line=start_line,
+                end_line=end_line,
+                classification=CLASSIFICATION_OUTSIDE_DIFF,
+                reason=REASON_GENERATED_FILE,
+                diff_status=status,
+            )
 
     # Rule 8: binary files lack line hunks (fail-closed by default, or opt-in exclude).
     if entry.get("is_binary"):
@@ -375,7 +381,12 @@ def _attribute_single_finding(
             and line_map["moved_lines_policy"] in ("ignore", "detect")
         ):
             all_moved, moved_from = resolve_moved_region(
-                line_map, canonical_path, matched, start_line, end_line
+                line_map,
+                canonical_path,
+                matched,
+                start_line,
+                end_line,
+                suppress_mode=(line_map["moved_lines_policy"] == "ignore"),
             )
             if all_moved:
                 if line_map["moved_lines_policy"] == "ignore":
@@ -503,10 +514,16 @@ def attribute_findings(
 
     by_new_path, by_old_path = _index_diff_entries(parsed_diff)
     raw_findings = envelope.get("findings", [])
+    gen_cache: dict[str, bool] = {}
 
     results = [
         _attribute_single_finding(
-            finding, by_new_path, by_old_path, mode, line_map=resolved_line_map
+            finding,
+            by_new_path,
+            by_old_path,
+            mode,
+            line_map=resolved_line_map,
+            gen_cache=gen_cache,
         )
         for finding in raw_findings
     ]

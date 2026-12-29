@@ -317,7 +317,7 @@ def _attribute_single_finding(
             diff_status=status,
         )
 
-    # Rules 10-12: overlap check against active hunk ranges.
+    # Rules 10-11: overlap check against active hunk ranges.
     target_ranges = _finding_target_ranges(entry, mode)
     matched = _overlapping_ranges(start_line, end_line, target_ranges)
     if matched:
@@ -338,7 +338,7 @@ def _attribute_single_finding(
             matched_ranges=matched,
         )
 
-    # Rule 10 (fallback): an added file cannot have pre-existing findings;
+    # Rule 12: an added file cannot have pre-existing findings;
     # a line outside its parsed added ranges fails closed as ambiguous.
     if status == "added":
         return _build_result(
@@ -405,6 +405,11 @@ def attribute_findings(
             r["end_line"] or 0,
             r["rule_id"],
             r["finding_id"],
+            r["severity"],
+            r["classification"],
+            r["reason"],
+            r["diff_status"] or "",
+            tuple((rng["start"], rng["end"]) for rng in r["matched_ranges"]),
         )
     )
 

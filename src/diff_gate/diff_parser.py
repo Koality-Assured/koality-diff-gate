@@ -432,6 +432,13 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
             "'deleted file mode' requires '/dev/null' as new path in 'Binary files' marker"
         )
 
+    if (entry.saw_new_file_mode or entry.saw_deleted_file_mode) and (
+        entry.rename_from is not None or entry.copy_from is not None
+    ):
+        raise DiffParseError(
+            "File entry cannot combine 'new file mode'/'deleted file mode' with rename/copy headers"
+        )
+
     if entry.copy_from is not None:
         status = "copied"
         old_path: str | None = entry.copy_from
@@ -487,6 +494,21 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
                 "'diff --git' new path disagrees with '+++' unified diff header"
             )
 
+    if entry.has_git_header and entry.rename_from is not None:
+        if (
+            entry.header_old_path != entry.rename_from
+            or entry.header_new_path != entry.rename_to
+        ):
+            raise DiffParseError(
+                "'diff --git' header paths disagree with rename headers"
+            )
+    if entry.has_git_header and entry.copy_from is not None:
+        if (
+            entry.header_old_path != entry.copy_from
+            or entry.header_new_path != entry.copy_to
+        ):
+            raise DiffParseError("'diff --git' header paths disagree with copy headers")
+
     if entry.rename_from is not None and entry.saw_unified_old:
         if entry.old_path != entry.rename_from or entry.new_path != entry.rename_to:
             raise DiffParseError(
@@ -520,17 +542,21 @@ def _finalize_file(entry: _MutableFileDiff) -> dict[str, Any]:
                     "Binary files marker paths disagree with copy headers"
                 )
         elif entry.has_git_header:
+            allow_new_dev_null = (
+                entry.binary_old_path is None and entry.saw_new_file_mode
+            )
+            allow_deleted_dev_null = (
+                entry.binary_new_path is None and entry.saw_deleted_file_mode
+            )
             if (
-                entry.binary_old_path is not None
-                and entry.header_old_path is not None
+                not allow_new_dev_null
                 and entry.binary_old_path != entry.header_old_path
             ):
                 raise DiffParseError(
                     "'diff --git' old path disagrees with 'Binary files' marker"
                 )
             if (
-                entry.binary_new_path is not None
-                and entry.header_new_path is not None
+                not allow_deleted_dev_null
                 and entry.binary_new_path != entry.header_new_path
             ):
                 raise DiffParseError(
@@ -690,6 +716,10 @@ def parse_unified_diff(text: str) -> dict[str, Any]:
             continue
 
         if in_binary_patch:
+            if line.startswith("Binary files "):
+                raise DiffParseError(
+                    f"Unexpected 'Binary files' marker inside GIT binary patch at line {idx + 1}"
+                )
             idx += 1
             continue
 

@@ -68,7 +68,7 @@ Rules evaluate strictly top-down for each finding:
 
 ## Determinism Contract
 
-- Results are sorted by `(canonical_path or "", raw_path or "", start_line or 0, end_line or 0, rule_id, finding_id)`.
+- Results are sorted totally by `(canonical_path or "", raw_path or "", start_line or 0, end_line or 0, rule_id, finding_id, severity, classification, reason, diff_status or "", matched_ranges)`.
 - `matched_ranges` are sorted by `(start, end)`.
 - Output is emitted as canonical UTF-8 JSON with `sort_keys=True`, `indent=2`, LF endings, and a trailing newline.
 - Repeated runs on identical inputs produce byte-identical output, with no network or LLM calls.

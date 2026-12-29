@@ -403,6 +403,72 @@ def test_parse_binary_files_rejects_header_mismatches() -> None:
             "Binary files a/img.bin and b/img.bin differ\n"
             "Binary files a/img.bin and b/img.bin differ\n"
         )
+    # One-sided /dev/null without new file mode
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "Binary files /dev/null and b/img.bin differ\n"
+        )
+    # One-sided /dev/null without deleted file mode
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(
+            "diff --git a/img.bin b/img.bin\n"
+            "Binary files a/img.bin and /dev/null differ\n"
+        )
+    # diff --git /dev/null vs non-null Binary files old path
+    with pytest.raises(DiffParseError, match="disagrees"):
+        parse_unified_diff(
+            "diff --git /dev/null b/img.bin\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_diff,match",
+    [
+        (
+            "diff --git a/a.py b/b.py\nrename from wrong.py\nrename to b.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\nrename from a.py\nrename to wrong.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ncopy from wrong.py\ncopy to b.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ncopy from a.py\ncopy to wrong.py\n",
+            "disagree",
+        ),
+        (
+            "diff --git a/a.py b/b.py\nnew file mode 100644\nrename from a.py\nrename to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ndeleted file mode 100644\nrename from a.py\nrename to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.py b/b.py\nnew file mode 100644\ncopy from a.py\ncopy to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.py b/b.py\ndeleted file mode 100644\ncopy from a.py\ncopy to b.py\n",
+            "cannot combine",
+        ),
+        (
+            "diff --git a/a.bin b/a.bin\nGIT binary patch\nliteral 0\nBinary files a/a.bin and b/a.bin differ\n",
+            "Unexpected 'Binary files' marker inside GIT binary patch",
+        ),
+    ],
+)
+def test_parse_rejects_remaining_header_cross_check_gaps(
+    bad_diff: str, match: str
+) -> None:
+    with pytest.raises(DiffParseError, match=match):
+        parse_unified_diff(bad_diff)
 
 
 @pytest.mark.parametrize(

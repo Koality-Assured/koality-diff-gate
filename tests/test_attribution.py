@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -777,3 +778,82 @@ def test_cli_attribute_error_exit_codes(tmp_path: Path) -> None:
         main(["attribute", "--diff", str(diff_path), "--envelope", str(bad_env)])
         == EXIT_INPUT_ERROR
     )
+
+
+def test_cli_stdin_utf8_under_cp1252_locale(tmp_path: Path) -> None:
+    """Regression: stdin must decode UTF-8 bytes even under PYTHONIOENCODING=cp1252."""
+    diff_text = (
+        "diff --git a/src/café.py b/src/café.py\n"
+        "index 1111111..2222222 100644\n"
+        '--- "a/src/caf\\303\\251.py"\n'
+        '+++ "b/src/caf\\303\\251.py"\n'
+        "@@ -1,2 +1,3 @@\n"
+        " x = 1\n"
+        "+y = 2\n"
+        " z = 3\n"
+    )
+    envelope = _make_envelope([_make_finding("src/café.py", 2)])
+    diff_bytes = diff_text.encode("utf-8")
+    env_bytes = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+
+    diff_file = tmp_path / "cafe.diff"
+    env_file = tmp_path / "cafe_env.json"
+    diff_file.write_bytes(diff_bytes)
+    env_file.write_bytes(env_bytes)
+
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"
+
+    proc_diff = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "diff_gate.cli",
+            "attribute",
+            "--diff",
+            "-",
+            "--envelope",
+            str(env_file),
+        ],
+        input=diff_bytes,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc_diff.returncode == EXIT_OK, proc_diff.stderr.decode("utf-8", "replace")
+    out_diff = json.loads(proc_diff.stdout.decode("utf-8"))
+    assert out_diff["results"][0]["classification"] == CLASSIFICATION_INTRODUCED
+    assert out_diff["results"][0]["reason"] == REASON_ADDED_LINE_OVERLAP
+    assert out_diff["results"][0]["canonical_path"] == "src/café.py"
+
+    proc_env = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "diff_gate.cli",
+            "attribute",
+            "--diff",
+            str(diff_file),
+            "--envelope",
+            "-",
+        ],
+        input=env_bytes,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc_env.returncode == EXIT_OK, proc_env.stderr.decode("utf-8", "replace")
+    assert proc_env.stdout == proc_diff.stdout
+
+
+def test_total_sort_key_handles_identical_finding_id_and_location() -> None:
+    """Regression: reversing two findings sharing finding_id/location stays byte-identical."""
+    parsed = parse_unified_diff(_MULTI_CASE_DIFF)
+    f_low = _make_finding("src/app.py", 2, idx=1, rule_id="DUP-001", severity="low")
+    f_high = _make_finding("src/app.py", 2, idx=1, rule_id="DUP-001", severity="high")
+    assert f_low["finding_id"] == f_high["finding_id"]
+
+    out_a = attribute_findings(parsed, _make_envelope([f_low, f_high]))
+    out_b = attribute_findings(parsed, _make_envelope([f_high, f_low]))
+    assert json.dumps(out_a, sort_keys=True) == json.dumps(out_b, sort_keys=True)
+    assert [r["severity"] for r in out_a["results"]] == ["high", "low"]

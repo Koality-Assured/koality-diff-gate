@@ -1,9 +1,11 @@
 """CLI entrypoint for ``koality-diff-gate``.
 
 Exit codes:
-  0 — success
-  2 — config / usage error (bad CLI args, missing file, conflicting stdin flags)
-  3 — malformed or invalid input (bad diff, traversal path, invalid JSON/envelope)
+  0 — pass / success (no blocking findings)
+  1 — fail (``gate`` only: one or more blocking introduced findings)
+  2 — config / CLI usage error (bad CLI args, invalid flag value, conflicting stdin flags)
+  3 — input error (malformed or invalid diff/envelope, non-UTF-8; missing file for ``gate``)
+  4 — internal unexpected error
 """
 
 from __future__ import annotations
@@ -22,10 +24,20 @@ from diff_gate.attribution import (
 )
 from diff_gate.diff_parser import DiffParseError, parse_unified_diff
 from diff_gate.envelope import EnvelopeError, canonical_json_dumps, load_envelope_text
+from diff_gate.gate import (
+    DEFAULT_FAIL_ON,
+    EXIT_FAIL,
+    EXIT_PASS,
+    VALID_SEVERITIES,
+    GateError,
+    evaluate_gate,
+)
 
-EXIT_OK = 0
+EXIT_OK = EXIT_PASS
+EXIT_BLOCKING = EXIT_FAIL
 EXIT_USAGE_ERROR = 2
 EXIT_INPUT_ERROR = 3
+EXIT_INTERNAL_ERROR = 4
 
 
 def _read_input(path_arg: str) -> str:
@@ -59,6 +71,8 @@ def _write_output(path_arg: str | None, content: str) -> None:
 def _load_diff_and_envelope(
     diff_path: str,
     envelope_path: str,
+    *,
+    missing_file_exit: int = EXIT_USAGE_ERROR,
 ) -> tuple[dict[str, object], dict[str, object]] | int:
     """Read, parse, and validate diff and envelope inputs, returning an exit code on error."""
     if diff_path == "-" and envelope_path == "-":
@@ -72,7 +86,7 @@ def _load_diff_and_envelope(
         diff_text = _read_input(diff_path)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE_ERROR
+        return missing_file_exit
     except (OSError, UnicodeDecodeError) as exc:
         print(f"error: failed to read diff input: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
@@ -81,7 +95,7 @@ def _load_diff_and_envelope(
         envelope_text = _read_input(envelope_path)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE_ERROR
+        return missing_file_exit
     except (OSError, UnicodeDecodeError) as exc:
         print(f"error: failed to read envelope input: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
@@ -154,6 +168,32 @@ def _cmd_attribute(args: argparse.Namespace) -> int:
     return _emit_json(args.out_path, attributed)
 
 
+def _cmd_gate(args: argparse.Namespace) -> int:
+    """Evaluate a unified diff and envelope v0 JSON into a deterministic gate report."""
+    loaded = _load_diff_and_envelope(
+        args.diff_path,
+        args.envelope_path,
+        missing_file_exit=EXIT_INPUT_ERROR,
+    )
+    if isinstance(loaded, int):
+        return loaded
+    parsed_diff, validated_envelope = loaded
+    try:
+        report = evaluate_gate(
+            parsed_diff,
+            validated_envelope,
+            fail_on=args.fail_on,
+            mode=args.mode,
+        )
+    except GateError as exc:
+        print(f"error: gate configuration error: {exc}", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+    emit_rc = _emit_json(args.out_path, report)
+    if emit_rc != EXIT_OK:
+        return emit_rc
+    return int(report["exit_code"])
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -221,14 +261,56 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Attribution filter mode (default: {DEFAULT_MODE}).",
     )
     attr_parser.set_defaults(handler=_cmd_attribute)
+
+    gate_parser = subparsers.add_parser(
+        "gate",
+        help="Evaluate diff and envelope v0 findings into a blocking/non-blocking gate report.",
+    )
+    gate_parser.add_argument(
+        "--diff",
+        dest="diff_path",
+        required=True,
+        help="Path to unified diff file ('-' for stdin).",
+    )
+    gate_parser.add_argument(
+        "--envelope",
+        dest="envelope_path",
+        required=True,
+        help="Path to findings envelope v0 JSON file ('-' for stdin).",
+    )
+    gate_parser.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=VALID_SEVERITIES,
+        default=DEFAULT_FAIL_ON,
+        help=f"Minimum introduced severity that blocks the gate (default: {DEFAULT_FAIL_ON}).",
+    )
+    gate_parser.add_argument(
+        "--mode",
+        dest="mode",
+        choices=VALID_MODES,
+        default=DEFAULT_MODE,
+        help=f"Attribution filter mode (default: {DEFAULT_MODE}).",
+    )
+    gate_parser.add_argument(
+        "--out",
+        dest="out_path",
+        default=None,
+        help="Output path for canonical JSON report (defaults to stdout; '-' for stdout).",
+    )
+    gate_parser.set_defaults(handler=_cmd_gate)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Main CLI dispatcher."""
+    """Main CLI dispatcher with top-level internal-error safety net."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.handler(args)
+    try:
+        return args.handler(args)
+    except Exception as exc:  # noqa: BLE001 — top-level safety net returns exit 4
+        print(f"error: internal error: {exc}", file=sys.stderr)
+        return EXIT_INTERNAL_ERROR
 
 
 if __name__ == "__main__":

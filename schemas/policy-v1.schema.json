@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://koality-assured.github.io/koality-diff-gate/schemas/policy-v1.schema.json",
+  "title": "Koality Diff Gate Policy v1",
+  "description": "Versioned severity policy configuration for deterministic diff-scoped security gating.",
+  "type": "object",
+  "required": [
+    "policy_version",
+    "fail_on",
+    "mode"
+  ],
+  "properties": {
+    "policy_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Semantic version (MAJOR.MINOR.PATCH) of the policy schema. Compatibility is checked against the engine."
+    },
+    "fail_on": {
+      "type": "string",
+      "enum": [
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info"
+      ],
+      "description": "Minimum effective severity at which an introduced finding blocks the gate."
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "added",
+        "diff_context",
+        "file"
+      ],
+      "description": "Attribution filter mode mirroring reviewdog semantics."
+    },
+    "fail_closed": {
+      "type": "boolean",
+      "const": true,
+      "description": "Fail-closed posture for ambiguous attribution. Only true is currently supported."
+    },
+    "rule_overrides": {
+      "type": "object",
+      "description": "Per-rule severity and/or action overrides keyed by exact rule_id.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/rule_override"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "rule_override": {
+      "type": "object",
+      "minProperties": 1,
+      "anyOf": [
+        {
+          "required": [
+            "severity"
+          ]
+        },
+        {
+          "required": [
+            "action"
+          ]
+        }
+      ],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ],
+          "description": "Override the finding's severity for gate evaluation."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "block",
+            "warn",
+            "ignore"
+          ],
+          "description": "Override the gate action for an introduced finding matching this rule_id. Takes precedence over both the override's severity and fail_on. Pre-existing and outside-diff findings never block regardless of action."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional human-readable rationale for the override."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

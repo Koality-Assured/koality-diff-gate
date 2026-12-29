@@ -174,3 +174,9 @@ def test_canonical_json_dumps_uses_lf_and_sorted_keys() -> None:
     rendered = canonical_json_dumps({"b": 1, "a": 2})
     assert rendered == '{\n  "a": 2,\n  "b": 1\n}\n'
     assert "\r" not in rendered
+
+
+@pytest.mark.parametrize("payload", ['{"x": 1e999}', '{"x": -1e999}'])
+def test_strict_json_loads_rejects_overflowing_floats(payload: str) -> None:
+    with pytest.raises(EnvelopeError, match="Non-finite JSON float"):
+        strict_json_loads(payload)

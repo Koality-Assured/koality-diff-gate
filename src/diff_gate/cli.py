@@ -3,7 +3,7 @@
 Exit codes:
   0 — pass / success (no blocking findings)
   1 — fail (``gate`` only: one or more blocking introduced findings)
-  2 — config / CLI usage error (bad CLI args, invalid flag value, conflicting stdin flags)
+  2 — config / CLI usage error (bad CLI args, invalid flag/policy value, conflicting flags/stdin)
   3 — input error (malformed or invalid diff/envelope, non-UTF-8; missing file for ``gate``)
   4 — internal unexpected error
 """
@@ -31,6 +31,12 @@ from diff_gate.gate import (
     VALID_SEVERITIES,
     GateError,
     evaluate_gate,
+)
+from diff_gate.policy import (
+    MAX_POLICY_BYTES,
+    PolicyError,
+    load_policy_bytes,
+    load_policy_file,
 )
 
 EXIT_OK = EXIT_PASS
@@ -170,6 +176,42 @@ def _cmd_attribute(args: argparse.Namespace) -> int:
 
 def _cmd_gate(args: argparse.Namespace) -> int:
     """Evaluate a unified diff and envelope v0 JSON into a deterministic gate report."""
+    stdin_sources = sum(
+        1 for p in (args.diff_path, args.envelope_path, args.policy_path) if p == "-"
+    )
+    if stdin_sources > 1:
+        print(
+            "error: cannot read more than one of --diff, --envelope, --policy from stdin ('-')",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE_ERROR
+
+    loaded_policy = None
+    if args.policy_path is not None:
+        if args.fail_on is not None or args.mode is not None:
+            print(
+                "error: --policy cannot be combined with --fail-on or --mode",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE_ERROR
+        try:
+            if args.policy_path == "-":
+                if hasattr(sys.stdin, "buffer"):
+                    raw_policy = sys.stdin.buffer.read(MAX_POLICY_BYTES + 1)
+                else:
+                    raw_policy = sys.stdin.read(MAX_POLICY_BYTES + 1).encode("utf-8")
+                loaded_policy = load_policy_bytes(raw_policy)
+            else:
+                loaded_policy = load_policy_file(args.policy_path)
+        except (PolicyError, OSError, UnicodeDecodeError) as exc:
+            print(f"error: invalid policy: {exc}", file=sys.stderr)
+            return EXIT_USAGE_ERROR
+        fail_on = loaded_policy["fail_on"]
+        mode = loaded_policy["mode"]
+    else:
+        fail_on = args.fail_on if args.fail_on is not None else DEFAULT_FAIL_ON
+        mode = args.mode if args.mode is not None else DEFAULT_MODE
+
     loaded = _load_diff_and_envelope(
         args.diff_path,
         args.envelope_path,
@@ -182,8 +224,9 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         report = evaluate_gate(
             parsed_diff,
             validated_envelope,
-            fail_on=args.fail_on,
-            mode=args.mode,
+            fail_on=fail_on,
+            mode=mode,
+            policy=loaded_policy,
         )
     except GateError as exc:
         print(f"error: gate configuration error: {exc}", file=sys.stderr)
@@ -279,18 +322,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to findings envelope v0 JSON file ('-' for stdin).",
     )
     gate_parser.add_argument(
+        "--policy",
+        dest="policy_path",
+        default=None,
+        help="Path to versioned JSON severity policy file ('-' for stdin; mutually exclusive with --fail-on and --mode).",
+    )
+    gate_parser.add_argument(
         "--fail-on",
         dest="fail_on",
         choices=VALID_SEVERITIES,
-        default=DEFAULT_FAIL_ON,
-        help=f"Minimum introduced severity that blocks the gate (default: {DEFAULT_FAIL_ON}).",
+        default=None,
+        help=f"Minimum introduced severity that blocks the gate (default: {DEFAULT_FAIL_ON} when --policy is omitted).",
     )
     gate_parser.add_argument(
         "--mode",
         dest="mode",
         choices=VALID_MODES,
-        default=DEFAULT_MODE,
-        help=f"Attribution filter mode (default: {DEFAULT_MODE}).",
+        default=None,
+        help=f"Attribution filter mode (default: {DEFAULT_MODE} when --policy is omitted).",
     )
     gate_parser.add_argument(
         "--out",

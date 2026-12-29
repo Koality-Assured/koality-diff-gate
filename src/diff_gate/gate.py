@@ -25,6 +25,12 @@ from diff_gate.attribution import (
     AttributionError,
     attribute_findings,
 )
+from diff_gate.policy import (
+    PolicyError,
+    compute_policy_file_digest,
+    normalize_policy,
+    validate_policy,
+)
 
 GATE_REPORT_VERSION = "0"
 VALID_SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
@@ -48,6 +54,9 @@ GATE_REASON_AMBIGUOUS_BLOCKING = "ambiguous_at_or_above_threshold"
 GATE_REASON_AMBIGUOUS_BELOW_THRESHOLD = "ambiguous_below_threshold"
 GATE_REASON_PRE_EXISTING = "pre_existing_not_blocking"
 GATE_REASON_OUTSIDE_DIFF = "outside_diff_not_blocking"
+GATE_REASON_RULE_OVERRIDE_BLOCK = "rule_override_block"
+GATE_REASON_RULE_OVERRIDE_WARN = "rule_override_warn"
+GATE_REASON_RULE_OVERRIDE_IGNORE = "rule_override_ignore"
 
 
 class GateError(ValueError):
@@ -134,16 +143,9 @@ def _evaluate_finding(
     rec: dict[str, Any],
     *,
     threshold_rank: int,
-) -> tuple[bool, str]:
-    """Determine ``(blocking, gate_reason)`` for a single attributed finding."""
-    classification = rec["classification"]
-    if classification == CLASSIFICATION_PRE_EXISTING:
-        return False, GATE_REASON_PRE_EXISTING
-    if classification == CLASSIFICATION_OUTSIDE_DIFF:
-        return False, GATE_REASON_OUTSIDE_DIFF
-    if classification != CLASSIFICATION_INTRODUCED:
-        raise GateError(f"Unsupported attribution classification {classification!r}")
-
+    override: dict[str, Any] | None = None,
+) -> tuple[bool, str, str]:
+    """Determine ``(blocking, gate_reason, effective_severity)`` for one finding."""
     severity = rec["severity"]
     if severity not in SEVERITY_RANK:
         supported = ", ".join(VALID_SEVERITIES)
@@ -151,7 +153,36 @@ def _evaluate_finding(
             f"Unsupported finding severity {severity!r}; expected one of: {supported}"
         )
 
-    meets_threshold = SEVERITY_RANK[severity] >= threshold_rank
+    effective_severity = severity
+    if override is not None and "severity" in override:
+        overridden_severity = override["severity"]
+        if overridden_severity not in SEVERITY_RANK:
+            supported = ", ".join(VALID_SEVERITIES)
+            raise GateError(
+                f"Unsupported override severity {overridden_severity!r}; "
+                f"expected one of: {supported}"
+            )
+        effective_severity = overridden_severity
+
+    classification = rec["classification"]
+    if classification == CLASSIFICATION_PRE_EXISTING:
+        return False, GATE_REASON_PRE_EXISTING, effective_severity
+    if classification == CLASSIFICATION_OUTSIDE_DIFF:
+        return False, GATE_REASON_OUTSIDE_DIFF, effective_severity
+    if classification != CLASSIFICATION_INTRODUCED:
+        raise GateError(f"Unsupported attribution classification {classification!r}")
+
+    if override is not None and "action" in override:
+        action = override["action"]
+        if action == "block":
+            return True, GATE_REASON_RULE_OVERRIDE_BLOCK, effective_severity
+        if action == "warn":
+            return False, GATE_REASON_RULE_OVERRIDE_WARN, effective_severity
+        if action == "ignore":
+            return False, GATE_REASON_RULE_OVERRIDE_IGNORE, effective_severity
+        raise GateError(f"Unsupported rule override action {action!r}")
+
+    meets_threshold = SEVERITY_RANK[effective_severity] >= threshold_rank
     is_ambiguous = bool(rec["is_ambiguous"])
     if meets_threshold:
         reason = (
@@ -159,14 +190,14 @@ def _evaluate_finding(
             if is_ambiguous
             else GATE_REASON_INTRODUCED_BLOCKING
         )
-        return True, reason
+        return True, reason, effective_severity
 
     reason = (
         GATE_REASON_AMBIGUOUS_BELOW_THRESHOLD
         if is_ambiguous
         else GATE_REASON_INTRODUCED_BELOW_THRESHOLD
     )
-    return False, reason
+    return False, reason, effective_severity
 
 
 def evaluate_gate(
@@ -175,35 +206,67 @@ def evaluate_gate(
     *,
     fail_on: str = DEFAULT_FAIL_ON,
     mode: str = DEFAULT_MODE,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a pull request diff and envelope v0 into a deterministic gate report.
 
-    Raises ``GateError`` on unsupported ``fail_on`` threshold, attribution mode,
-    classification, or finding severity.
+    When ``policy`` is supplied, it is validated against the policy v1 schema
+    and becomes authoritative for ``fail_on``, ``mode``, ``rule_overrides``,
+    ``policy_version``, and ``policy_digest``. Raises ``GateError`` on invalid
+    configuration, policy, classification, or finding severity.
     """
-    if fail_on not in SEVERITY_RANK:
+    normalized_policy: dict[str, Any] | None = None
+    rule_overrides: dict[str, dict[str, str]] = {}
+
+    if policy is not None:
+        if not isinstance(policy, dict):
+            raise GateError("Policy must be a JSON object")
+        errors = validate_policy(policy)
+        if errors:
+            raise GateError(f"Policy validation failed: {'; '.join(errors)}")
+        try:
+            normalized_policy = normalize_policy(policy)
+        except PolicyError as exc:
+            raise GateError(str(exc)) from exc
+        effective_fail_on = normalized_policy["fail_on"]
+        effective_mode = normalized_policy["mode"]
+        rule_overrides = normalized_policy["rule_overrides"]
+    else:
+        effective_fail_on = fail_on
+        effective_mode = mode
+
+    if effective_fail_on not in SEVERITY_RANK:
         supported = ", ".join(VALID_SEVERITIES)
         raise GateError(
-            f"Unsupported fail_on severity {fail_on!r}; expected one of: {supported}"
+            f"Unsupported fail_on severity {effective_fail_on!r}; expected one of: {supported}"
         )
-    if mode not in VALID_MODES:
+    if effective_mode not in VALID_MODES:
         supported = ", ".join(VALID_MODES)
         raise GateError(
-            f"Unsupported attribution mode {mode!r}; expected one of: {supported}"
+            f"Unsupported attribution mode {effective_mode!r}; expected one of: {supported}"
         )
 
     try:
-        attributed = attribute_findings(parsed_diff, envelope, mode=mode)
+        attributed = attribute_findings(parsed_diff, envelope, mode=effective_mode)
     except AttributionError as exc:
         raise GateError(str(exc)) from exc
 
-    threshold_rank = SEVERITY_RANK[fail_on]
+    threshold_rank = SEVERITY_RANK[effective_fail_on]
     annotated_findings: list[dict[str, Any]] = []
     blocking_count = 0
     non_blocking_count = 0
 
     for rec in attributed["results"]:
-        blocking, gate_reason = _evaluate_finding(rec, threshold_rank=threshold_rank)
+        override = (
+            rule_overrides.get(rec["rule_id"])
+            if normalized_policy is not None
+            else None
+        )
+        blocking, gate_reason, effective_severity = _evaluate_finding(
+            rec,
+            threshold_rank=threshold_rank,
+            override=override,
+        )
         if blocking:
             blocking_count += 1
         else:
@@ -211,6 +274,11 @@ def evaluate_gate(
         annotated = dict(rec)
         annotated["blocking"] = blocking
         annotated["gate_reason"] = gate_reason
+        if normalized_policy is not None:
+            annotated["effective_severity"] = effective_severity
+            annotated["policy_override"] = (
+                dict(override) if override is not None else None
+            )
         annotated_findings.append(annotated)
 
     annotated_findings.sort(
@@ -228,19 +296,23 @@ def evaluate_gate(
             tuple((rng["start"], rng["end"]) for rng in r["matched_ranges"]),
             not r["blocking"],
             r["gate_reason"],
+            r.get("effective_severity", r["severity"]),
         )
     )
 
     attr_summary = attributed["summary"]
     verdict = VERDICT_FAIL if blocking_count > 0 else VERDICT_PASS
     exit_code = EXIT_FAIL if blocking_count > 0 else EXIT_PASS
-    policy_digest = compute_policy_digest(
-        fail_on=fail_on,
-        mode=mode,
-        fail_closed=True,
-    )
+    if normalized_policy is not None:
+        policy_digest = compute_policy_file_digest(normalized_policy)
+    else:
+        policy_digest = compute_policy_digest(
+            fail_on=effective_fail_on,
+            mode=effective_mode,
+            fail_closed=True,
+        )
 
-    return {
+    report: dict[str, Any] = {
         "diff_summary": summarize_diff(parsed_diff),
         "engine": {
             "name": ENGINE_NAME,
@@ -248,10 +320,10 @@ def evaluate_gate(
         },
         "envelope_version": str(envelope.get("envelope_version", ENVELOPE_VERSION)),
         "exit_code": exit_code,
-        "fail_on": fail_on,
+        "fail_on": effective_fail_on,
         "findings": annotated_findings,
         "gate_report_version": GATE_REPORT_VERSION,
-        "mode": mode,
+        "mode": effective_mode,
         "policy_digest": policy_digest,
         "summary": {
             "ambiguous": attr_summary["ambiguous"],
@@ -264,3 +336,6 @@ def evaluate_gate(
         },
         "verdict": verdict,
     }
+    if normalized_policy is not None:
+        report["policy_version"] = normalized_policy["policy_version"]
+    return report

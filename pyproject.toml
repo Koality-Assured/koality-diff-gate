@@ -39,11 +39,13 @@ packages = ["src/diff_gate"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "schemas/findings-envelope-v0.schema.json" = "diff_gate/schemas/findings-envelope-v0.schema.json"
+"schemas/policy-v1.schema.json" = "diff_gate/schemas/policy-v1.schema.json"
 
 [tool.hatch.build.targets.sdist]
 include = [
     "/src",
     "/schemas",
+    "/policies",
     "/tests",
     "/README.md",
     "/LICENSE",

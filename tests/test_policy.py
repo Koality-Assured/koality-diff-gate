@@ -333,9 +333,13 @@ def test_policy_file_rejects_ntfs_junction_or_symlink(
             load_policy_file(str(sym_file))
         sym_dir = tmp_path / "sym_dir"
         sym_dir.symlink_to(real_dir)
-        monkeypatch.chdir(sym_dir / "sub")
+        # On POSIX, chdir() resolves symlinks in the kernel; test relative paths
+        # that traverse the symlinked directory directly and before a ".." segment.
+        monkeypatch.chdir(tmp_path)
         with pytest.raises(PolicyError, match="symlink|junction"):
-            load_policy_file("p.json")
+            load_policy_file("sym_dir/sub/p.json")
+        with pytest.raises(PolicyError, match="symlink|junction"):
+            load_policy_file("sym_dir/../real_dir/policy.json")
         monkeypatch.undo()
 
 

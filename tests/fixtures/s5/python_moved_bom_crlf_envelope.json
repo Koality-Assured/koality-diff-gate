@@ -1,0 +1,128 @@
+{
+  "engine": {
+    "name": "koality-findings-normalizer",
+    "version": "0.1.0"
+  },
+  "envelope_version": "0",
+  "findings": [
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "finding_id": "0001111111111111111111111111111111111111111111111111111111111111",
+      "location": {
+        "path": "src/new_runner.py",
+        "start_line": 2
+      },
+      "message": "Synthetic finding SYNTH-PY-MOVED.",
+      "rule_id": "SYNTH-PY-MOVED",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "finding_id": "0002222222222222222222222222222222222222222222222222222222222222",
+      "location": {
+        "path": "src/new_runner.py",
+        "start_line": 4
+      },
+      "message": "Synthetic finding SYNTH-PY-DUP-NEW.",
+      "rule_id": "SYNTH-PY-DUP-NEW",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+      "finding_id": "0003333333333333333333333333333333333333333333333333333333333333",
+      "location": {
+        "path": "src/new_runner.py",
+        "start_line": 5
+      },
+      "message": "Synthetic finding SYNTH-PY-NEW.",
+      "rule_id": "SYNTH-PY-NEW",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "medium",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "4444444444444444444444444444444444444444444444444444444444444444",
+      "finding_id": "0004444444444444444444444444444444444444444444444444444444444444",
+      "location": {
+        "path": "gen/api_pb2.py",
+        "start_line": 2
+      },
+      "message": "Synthetic finding SYNTH-PY-GEN.",
+      "rule_id": "SYNTH-PY-GEN",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    },
+    {
+      "confidence": "high",
+      "envelope_version": "0",
+      "evidence_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+      "finding_id": "0005555555555555555555555555555555555555555555555555555555555555",
+      "location": {
+        "path": "assets/synth_logo.bin",
+        "start_line": 1
+      },
+      "message": "Synthetic finding SYNTH-PY-BIN.",
+      "rule_id": "SYNTH-PY-BIN",
+      "rule_version": "1.0.0",
+      "scanner": {
+        "dialect_version": "2.1.0",
+        "name": "synth-scanner",
+        "output_dialect": "sarif-2.1.0",
+        "version": "1.0.0"
+      },
+      "severity": "high",
+      "timestamps": {
+        "ingested_at": "2026-12-29T00:00:00Z"
+      }
+    }
+  ],
+  "pack": {
+    "name": "sarif-2.1.0",
+    "version": "0.1.0"
+  }
+}

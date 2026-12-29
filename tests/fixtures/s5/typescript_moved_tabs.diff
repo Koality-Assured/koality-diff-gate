@@ -1,0 +1,27 @@
+diff --git a/dist/bundle.min.js b/dist/bundle.min.js
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/dist/bundle.min.js
+@@ -0,0 +1,1 @@
++function synthMin(){return 1;}
+diff --git a/src/newHandler.ts b/src/newHandler.ts
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/src/newHandler.ts
+@@ -0,0 +1,5 @@
++export function newHandler(input: string): string {
++  return synthRenderHtml(input);
++  return synthBuildQuery(userId, tableRef);
++  return synthBrandNewCall(payload);
++}
+diff --git a/src/oldHandler.ts b/src/oldHandler.ts
+index 3333333..4444444 100644
+--- a/src/oldHandler.ts
++++ b/src/oldHandler.ts
+@@ -1,4 +1,2 @@
+ export function oldHandler(input: string): string {
+-	return synthRenderHtml(input);
+-	return synthBuildQuery(userId, tableName);
+ }

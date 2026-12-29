@@ -19,7 +19,6 @@ import importlib.resources
 import json
 import os
 import re
-import stat
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from diff_gate.envelope import EnvelopeError, strict_json_loads
+from diff_gate.io_safety import assert_safe_regular_file, safe_read_file_bytes
 
 POLICY_SCHEMA_FILENAME = "policy-v1.schema.json"
 SUPPORTED_POLICY_MAJOR = 1
@@ -39,7 +39,6 @@ SUPPORTED_POLICY_VERSION = (
 VALID_ACTIONS: tuple[str, ...] = ("block", "warn", "ignore")
 MAX_POLICY_BYTES = 1_048_576  # 1 MiB
 
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _UTF8_BOM = b"\xef\xbb\xbf"
 _SEMVER_RE = re.compile(
     r"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z",
@@ -256,123 +255,22 @@ def load_policy_text(text: str) -> dict[str, Any]:
     return normalize_policy(data)
 
 
-def _is_reparse_point_or_symlink(path: Path, st: os.stat_result) -> bool:
-    """Return True if ``st``/``path`` indicates a symlink, NTFS junction, or reparse point."""
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
-    if file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-        return True
-    if hasattr(os.path, "isjunction") and os.path.isjunction(path):
-        return True
-    return False
-
-
-def _expand_prefixes(base: Path, tail: tuple[str, ...]) -> list[Path]:
-    """Return every progressive path prefix from the root of ``base`` through ``tail``."""
-    base_parts = base.parts
-    if not base_parts:
-        raise PolicyError(f"Invalid base path: {base!r}")
-
-    current = Path(base_parts[0])
-    prefixes: list[Path] = [current]
-    for part in base_parts[1:]:
-        if part == ".":
-            continue
-        current = current / part
-        prefixes.append(current)
-    for part in tail:
-        if part == ".":
-            continue
-        current = current / part
-        prefixes.append(current)
-    return prefixes
-
-
 def _assert_safe_policy_path(path_arg: str) -> tuple[Path, os.stat_result]:
     """Verify ``path_arg`` is a regular file with no symlink/junction components."""
-    if not path_arg or "\x00" in path_arg:
-        raise PolicyError(f"Invalid policy path: {path_arg!r}")
-
-    raw_path = Path(path_arg)
-    parts = raw_path.parts
-    if not parts:
-        raise PolicyError(f"Invalid policy path: {path_arg!r}")
-
-    if raw_path.is_absolute():
-        prefixes = _expand_prefixes(Path(parts[0]), parts[1:])
-    elif raw_path.drive:
-        # Windows drive-relative path (e.g. "C:policy.json" or "C:sub\\..\\p.json"):
-        # anchor at that drive's cwd via abspath(drive) without collapsing user ".." segments.
-        drive_cwd = Path(os.path.abspath(raw_path.drive))
-        prefixes = _expand_prefixes(drive_cwd, parts[1:])
-    elif raw_path.root:
-        # Windows root-relative path without drive letter (e.g. "\\dir\\policy.json").
-        root_anchor = Path(os.path.abspath(raw_path.root)).anchor
-        prefixes = _expand_prefixes(Path(root_anchor), parts[1:])
-    else:
-        # Plain relative path: check every ancestor of cwd as well as user components.
-        prefixes = _expand_prefixes(Path.cwd(), parts)
-
-    last_stat: os.stat_result | None = None
-    for candidate in prefixes:
-        try:
-            st = os.lstat(candidate)
-        except FileNotFoundError as exc:
-            raise PolicyError(f"Policy file not found: {path_arg}") from exc
-        except OSError as exc:
-            raise PolicyError(
-                f"Cannot inspect policy path {path_arg!r}: {exc}"
-            ) from exc
-        if _is_reparse_point_or_symlink(candidate, st):
-            raise PolicyError(
-                f"Policy path must not traverse symlink or NTFS junction: {candidate}"
-            )
-        last_stat = st
-
-    assert last_stat is not None
-    if not stat.S_ISREG(last_stat.st_mode):
-        raise PolicyError(f"Policy path must be a regular file: {path_arg}")
-    if last_stat.st_size > MAX_POLICY_BYTES:
-        raise PolicyError(
-            f"Policy file exceeds maximum size of {MAX_POLICY_BYTES} bytes: {path_arg}"
-        )
-    return raw_path, last_stat
+    return assert_safe_regular_file(
+        path_arg,
+        max_bytes=MAX_POLICY_BYTES,
+        label="Policy",
+        error_cls=PolicyError,
+    )
 
 
 def load_policy_file(path_arg: str) -> dict[str, Any]:
     """Safely read, validate, and normalize a policy JSON file from disk."""
-    path, lstat_result = _assert_safe_policy_path(path_arg)
-    # O_NONBLOCK prevents blocking on FIFOs on POSIX prior to fstat S_ISREG validation.
-    # O_NOFOLLOW is unavailable on Windows, where _assert_safe_policy_path plus the
-    # post-open (st_dev, st_ino) check below guard against symlink/junction swaps.
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
+    raw_bytes = safe_read_file_bytes(
+        path_arg,
+        max_bytes=MAX_POLICY_BYTES,
+        label="Policy",
+        error_cls=PolicyError,
     )
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise PolicyError(f"Failed to open policy file {path_arg!r}: {exc}") from exc
-
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            fstat_result = os.fstat(fh.fileno())
-            if not stat.S_ISREG(fstat_result.st_mode):
-                raise PolicyError(f"Policy path must be a regular file: {path_arg}")
-            if (
-                lstat_result.st_dev != fstat_result.st_dev
-                or lstat_result.st_ino != fstat_result.st_ino
-            ):
-                raise PolicyError(
-                    f"Policy file changed during open (possible symlink race): {path_arg}"
-                )
-            raw_bytes = fh.read(MAX_POLICY_BYTES + 1)
-    except PolicyError:
-        raise
-    except OSError as exc:
-        raise PolicyError(f"Failed to read policy file {path_arg!r}: {exc}") from exc
-
     return load_policy_bytes(raw_bytes)

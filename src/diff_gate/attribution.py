@@ -14,10 +14,21 @@ See ``docs/attribution.md`` for the authoritative decision table.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 from diff_gate import ENGINE_NAME, ENVELOPE_VERSION, __version__
 from diff_gate.diff_parser import DiffParseError, validate_diff_path
+from diff_gate.line_mapping import (
+    DEFAULT_BINARY_FILES,
+    DEFAULT_GENERATED_FILES,
+    DEFAULT_MOVED_LINES,
+    DEFAULT_MOVED_SIMILARITY_THRESHOLD,
+    LineMappingError,
+    build_line_map,
+    is_generated_path,
+    resolve_moved_region,
+    summarize_line_map,
+)
 
 ATTRIBUTION_VERSION = "0"
 VALID_MODES: tuple[str, ...] = ("added", "diff_context", "file")
@@ -46,6 +57,10 @@ REASON_COPIED_UNCHANGED_LINE = "copied_unchanged_line"
 REASON_FILE_NOT_IN_DIFF = "file_not_in_diff"
 REASON_DELETED_FILE = "deleted_file"
 REASON_RENAMED_OLD_PATH = "renamed_old_path"
+REASON_GENERATED_FILE = "generated_file"
+REASON_BINARY_FILE_EXCLUDED = "binary_file_excluded"
+REASON_MOVED_UNCHANGED_LINE = "moved_unchanged_line"
+REASON_MOVED_LINE_DETECTED = "moved_line_detected"
 
 
 class AttributionError(ValueError):
@@ -122,9 +137,10 @@ def _build_result(
     reason: str,
     diff_status: str | None,
     matched_ranges: list[dict[str, int]] | None = None,
+    moved_from: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble a canonical attribution record for one finding."""
-    return {
+    record: dict[str, Any] = {
         "canonical_path": canonical_path,
         "classification": classification,
         "diff_status": diff_status,
@@ -138,6 +154,9 @@ def _build_result(
         "severity": finding.get("severity", ""),
         "start_line": start_line,
     }
+    if moved_from is not None:
+        record["moved_from"] = moved_from
+    return record
 
 
 def _index_diff_entries(
@@ -161,6 +180,8 @@ def _attribute_single_finding(
     by_new_path: dict[str, list[dict[str, Any]]],
     by_old_path: dict[str, list[dict[str, Any]]],
     mode: str,
+    line_map: dict[str, Any] | None = None,
+    gen_cache: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Classify one finding according to the authoritative decision table."""
     location = finding.get("location")
@@ -291,8 +312,41 @@ def _attribute_single_finding(
     entry = post_matches[0]
     status = entry.get("status")
 
-    # Rule 8: binary files lack line hunks (fail-closed).
+    # Optional Slice 5 rule: exclude configured generated-file paths safely.
+    if line_map is not None and line_map["generated_files_policy"] == "exclude":
+        if gen_cache is not None:
+            if canonical_path not in gen_cache:
+                gen_cache[canonical_path] = is_generated_path(
+                    canonical_path, line_map["generated_patterns"]
+                )
+            is_gen = gen_cache[canonical_path]
+        else:
+            is_gen = is_generated_path(canonical_path, line_map["generated_patterns"])
+        if is_gen:
+            return _build_result(
+                finding,
+                raw_path=raw_path,
+                canonical_path=canonical_path,
+                start_line=start_line,
+                end_line=end_line,
+                classification=CLASSIFICATION_OUTSIDE_DIFF,
+                reason=REASON_GENERATED_FILE,
+                diff_status=status,
+            )
+
+    # Rule 8: binary files lack line hunks (fail-closed by default, or opt-in exclude).
     if entry.get("is_binary"):
+        if line_map is not None and line_map["binary_files_policy"] == "exclude":
+            return _build_result(
+                finding,
+                raw_path=raw_path,
+                canonical_path=canonical_path,
+                start_line=start_line,
+                end_line=end_line,
+                classification=CLASSIFICATION_OUTSIDE_DIFF,
+                reason=REASON_BINARY_FILE_EXCLUDED,
+                diff_status=status,
+            )
         return _build_result(
             finding,
             raw_path=raw_path,
@@ -321,6 +375,46 @@ def _attribute_single_finding(
     target_ranges = _finding_target_ranges(entry, mode)
     matched = _overlapping_ranges(start_line, end_line, target_ranges)
     if matched:
+        if (
+            mode == "added"
+            and line_map is not None
+            and line_map["moved_lines_policy"] in ("ignore", "detect")
+        ):
+            all_moved, moved_from = resolve_moved_region(
+                line_map,
+                canonical_path,
+                matched,
+                start_line,
+                end_line,
+                suppress_mode=(line_map["moved_lines_policy"] == "ignore"),
+            )
+            if all_moved:
+                if line_map["moved_lines_policy"] == "ignore":
+                    return _build_result(
+                        finding,
+                        raw_path=raw_path,
+                        canonical_path=canonical_path,
+                        start_line=start_line,
+                        end_line=end_line,
+                        classification=CLASSIFICATION_PRE_EXISTING,
+                        reason=REASON_MOVED_UNCHANGED_LINE,
+                        diff_status=status,
+                        matched_ranges=matched,
+                        moved_from=moved_from,
+                    )
+                return _build_result(
+                    finding,
+                    raw_path=raw_path,
+                    canonical_path=canonical_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    classification=CLASSIFICATION_INTRODUCED,
+                    reason=REASON_MOVED_LINE_DETECTED,
+                    diff_status=status,
+                    matched_ranges=matched,
+                    moved_from=moved_from,
+                )
+
         overlap_reason = (
             REASON_ADDED_LINE_OVERLAP
             if mode == "added"
@@ -377,6 +471,12 @@ def attribute_findings(
     envelope: dict[str, Any],
     *,
     mode: str = DEFAULT_MODE,
+    moved_lines: str = DEFAULT_MOVED_LINES,
+    moved_similarity_threshold: float = DEFAULT_MOVED_SIMILARITY_THRESHOLD,
+    generated_files: str = DEFAULT_GENERATED_FILES,
+    generated_patterns: Sequence[str] | None = None,
+    binary_files: str = DEFAULT_BINARY_FILES,
+    line_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attribute every finding in ``envelope`` against ``parsed_diff``.
 
@@ -390,11 +490,41 @@ def attribute_findings(
             f"Unsupported attribution mode {mode!r}; expected one of: {supported}"
         )
 
+    line_mapping_active = (
+        line_map is not None
+        or moved_lines != DEFAULT_MOVED_LINES
+        or moved_similarity_threshold != DEFAULT_MOVED_SIMILARITY_THRESHOLD
+        or generated_files != DEFAULT_GENERATED_FILES
+        or generated_patterns is not None
+        or binary_files != DEFAULT_BINARY_FILES
+    )
+    resolved_line_map = line_map
+    if resolved_line_map is None and line_mapping_active:
+        try:
+            resolved_line_map = build_line_map(
+                parsed_diff,
+                moved_lines=moved_lines,
+                moved_similarity_threshold=moved_similarity_threshold,
+                generated_files=generated_files,
+                generated_patterns=generated_patterns,
+                binary_files=binary_files,
+            )
+        except LineMappingError as exc:
+            raise AttributionError(str(exc)) from exc
+
     by_new_path, by_old_path = _index_diff_entries(parsed_diff)
     raw_findings = envelope.get("findings", [])
+    gen_cache: dict[str, bool] = {}
 
     results = [
-        _attribute_single_finding(finding, by_new_path, by_old_path, mode)
+        _attribute_single_finding(
+            finding,
+            by_new_path,
+            by_old_path,
+            mode,
+            line_map=resolved_line_map,
+            gen_cache=gen_cache,
+        )
         for finding in raw_findings
     ]
     results.sort(
@@ -410,6 +540,16 @@ def attribute_findings(
             r["reason"],
             r["diff_status"] or "",
             tuple((rng["start"], rng["end"]) for rng in r["matched_ranges"]),
+            tuple(
+                (
+                    m["to_line"],
+                    m["from_path"],
+                    m["from_line"],
+                    m["match_kind"],
+                    m["similarity"],
+                )
+                for m in r.get("moved_from", ())
+            ),
         )
     )
 
@@ -425,7 +565,7 @@ def attribute_findings(
         if rec["is_ambiguous"]:
             counts["ambiguous"] += 1
 
-    return {
+    output: dict[str, Any] = {
         "attribution_version": ATTRIBUTION_VERSION,
         "engine": {
             "name": ENGINE_NAME,
@@ -437,3 +577,6 @@ def attribute_findings(
         "results": results,
         "summary": counts,
     }
+    if resolved_line_map is not None:
+        output["line_mapping"] = summarize_line_map(resolved_line_map)
+    return output

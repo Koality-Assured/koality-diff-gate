@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import Sequence
 
 from diff_gate import __version__
@@ -32,6 +31,27 @@ from diff_gate.gate import (
     GateError,
     evaluate_gate,
 )
+from diff_gate.io_safety import (
+    MAX_DIFF_BYTES,
+    MAX_ENVELOPE_BYTES,
+    SafeIOError,
+    safe_read_file_bytes,
+    safe_read_stdin_bytes,
+    safe_write_file_bytes,
+)
+from diff_gate.line_mapping import (
+    BINARY_FILES_POLICIES,
+    DEFAULT_BINARY_FILES,
+    DEFAULT_GENERATED_FILES,
+    DEFAULT_GENERATED_PATTERNS,
+    DEFAULT_MOVED_LINES,
+    DEFAULT_MOVED_SIMILARITY_THRESHOLD,
+    GENERATED_FILES_POLICIES,
+    MOVED_LINES_POLICIES,
+    LineMappingError,
+    parse_similarity_threshold_arg,
+    validate_generated_patterns,
+)
 from diff_gate.policy import (
     MAX_POLICY_BYTES,
     PolicyError,
@@ -46,20 +66,28 @@ EXIT_INPUT_ERROR = 3
 EXIT_INTERNAL_ERROR = 4
 
 
-def _read_input(path_arg: str) -> str:
-    """Read UTF-8 text from a file path or stdin (``-``)."""
+def _read_input(path_arg: str, *, max_bytes: int, label: str) -> str:
+    """Safely read bounded UTF-8 text from a regular file path or stdin (``-``)."""
     if path_arg == "-":
-        if hasattr(sys.stdin, "buffer"):
-            return sys.stdin.buffer.read().decode("utf-8")
-        return sys.stdin.read()
-    path = Path(path_arg)
-    if not path.exists() or not path.is_file():
-        raise FileNotFoundError(f"Input file not found: {path_arg}")
-    return path.read_text(encoding="utf-8")
+        raw_bytes = safe_read_stdin_bytes(
+            sys.stdin,
+            max_bytes=max_bytes,
+            label=label,
+            error_cls=SafeIOError,
+        )
+    else:
+        raw_bytes = safe_read_file_bytes(
+            path_arg,
+            max_bytes=max_bytes,
+            label=label,
+            error_cls=SafeIOError,
+            preserve_not_found=True,
+        )
+    return raw_bytes.decode("utf-8")
 
 
 def _write_output(path_arg: str | None, content: str) -> None:
-    """Write deterministic LF UTF-8 text to a file path or stdout."""
+    """Write deterministic LF UTF-8 text to a regular file path or stdout."""
     encoded = content.encode("utf-8")
     if path_arg is None or path_arg == "-":
         if hasattr(sys.stdout, "buffer"):
@@ -68,10 +96,7 @@ def _write_output(path_arg: str | None, content: str) -> None:
         else:
             sys.stdout.write(content)
         return
-    out_path = Path(path_arg)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("wb") as fh:
-        fh.write(encoded)
+    safe_write_file_bytes(path_arg, encoded, label="Output", error_cls=SafeIOError)
 
 
 def _load_diff_and_envelope(
@@ -79,6 +104,7 @@ def _load_diff_and_envelope(
     envelope_path: str,
     *,
     missing_file_exit: int = EXIT_USAGE_ERROR,
+    include_lines: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]] | int:
     """Read, parse, and validate diff and envelope inputs, returning an exit code on error."""
     if diff_path == "-" and envelope_path == "-":
@@ -89,25 +115,27 @@ def _load_diff_and_envelope(
         return EXIT_USAGE_ERROR
 
     try:
-        diff_text = _read_input(diff_path)
+        diff_text = _read_input(diff_path, max_bytes=MAX_DIFF_BYTES, label="Diff")
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return missing_file_exit
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, SafeIOError) as exc:
         print(f"error: failed to read diff input: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
 
     try:
-        envelope_text = _read_input(envelope_path)
+        envelope_text = _read_input(
+            envelope_path, max_bytes=MAX_ENVELOPE_BYTES, label="Envelope"
+        )
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return missing_file_exit
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, SafeIOError) as exc:
         print(f"error: failed to read envelope input: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
 
     try:
-        parsed_diff = parse_unified_diff(diff_text)
+        parsed_diff = parse_unified_diff(diff_text, include_lines=include_lines)
     except DiffParseError as exc:
         print(f"error: invalid diff: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
@@ -119,6 +147,104 @@ def _load_diff_and_envelope(
         return EXIT_INPUT_ERROR
 
     return parsed_diff, validated_envelope
+
+
+def _resolve_line_mapping_options(
+    args: argparse.Namespace,
+) -> tuple[str, float, str, tuple[str, ...] | None, str] | int:
+    """Validate Slice 5 line-mapping CLI flags, returning EXIT_USAGE_ERROR on error."""
+    moved_lines = args.moved_lines
+    try:
+        threshold = parse_similarity_threshold_arg(args.moved_similarity_threshold)
+    except LineMappingError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+
+    generated_files = args.generated_files
+    binary_files = args.binary_files
+    raw_custom = args.generated_pattern or []
+    no_defaults = bool(args.no_default_generated_patterns)
+
+    generated_patterns: tuple[str, ...] | None
+    if raw_custom or no_defaults:
+        combined = (
+            list(raw_custom)
+            if no_defaults
+            else [
+                *DEFAULT_GENERATED_PATTERNS,
+                *raw_custom,
+            ]
+        )
+        try:
+            generated_patterns = validate_generated_patterns(combined)
+        except LineMappingError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE_ERROR
+    else:
+        generated_patterns = None
+
+    return moved_lines, threshold, generated_files, generated_patterns, binary_files
+
+
+def _add_line_mapping_args(subparser: argparse.ArgumentParser) -> None:
+    """Attach Slice 5 line-mapping CLI flags to ``attribute`` or ``gate``."""
+    subparser.add_argument(
+        "--moved-lines",
+        dest="moved_lines",
+        choices=MOVED_LINES_POLICIES,
+        default=DEFAULT_MOVED_LINES,
+        help=(
+            "Moved-code handling policy: 'flag' disables matching (default), "
+            "'detect' records moved_from provenance while still flagging as introduced, "
+            "'ignore' classifies relocated-unchanged lines as pre-existing."
+        ),
+    )
+    subparser.add_argument(
+        "--moved-similarity-threshold",
+        dest="moved_similarity_threshold",
+        default=str(DEFAULT_MOVED_SIMILARITY_THRESHOLD),
+        help=(
+            "Finite similarity threshold in [0.80, 1.0] for moved-code matching "
+            f"(default: {DEFAULT_MOVED_SIMILARITY_THRESHOLD}; 1.0 requires exact normalized match)."
+        ),
+    )
+    subparser.add_argument(
+        "--generated-files",
+        dest="generated_files",
+        choices=GENERATED_FILES_POLICIES,
+        default=DEFAULT_GENERATED_FILES,
+        help=(
+            "Generated-file handling: 'flag' attributes normally (default), "
+            "'exclude' classifies matching paths as outside-diff (generated_file)."
+        ),
+    )
+    subparser.add_argument(
+        "--generated-pattern",
+        dest="generated_pattern",
+        action="append",
+        default=None,
+        help=(
+            "Additional POSIX glob pattern for generated-file detection "
+            "(repeatable; requires --generated-files exclude to suppress findings)."
+        ),
+    )
+    subparser.add_argument(
+        "--no-default-generated-patterns",
+        dest="no_default_generated_patterns",
+        action="store_true",
+        default=False,
+        help="Do not include built-in generated-file patterns; use only --generated-pattern entries.",
+    )
+    subparser.add_argument(
+        "--binary-files",
+        dest="binary_files",
+        choices=BINARY_FILES_POLICIES,
+        default=DEFAULT_BINARY_FILES,
+        help=(
+            "Binary-file handling: 'fail-closed' classifies as ambiguous introduced (default), "
+            "'exclude' classifies as outside-diff (binary_file_excluded)."
+        ),
+    )
 
 
 def _emit_json(out_path: str | None, payload: object) -> int:
@@ -134,7 +260,7 @@ def _emit_json(out_path: str | None, payload: object) -> int:
     except UnicodeEncodeError as exc:
         print(f"error: failed to encode output as UTF-8: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
-    except OSError as exc:
+    except (OSError, SafeIOError) as exc:
         print(f"error: failed to write output: {exc}", file=sys.stderr)
         return EXIT_USAGE_ERROR
 
@@ -158,7 +284,16 @@ def _cmd_load(args: argparse.Namespace) -> int:
 
 def _cmd_attribute(args: argparse.Namespace) -> int:
     """Attribute findings in an envelope v0 JSON against a unified diff."""
-    loaded = _load_diff_and_envelope(args.diff_path, args.envelope_path)
+    lm_opts = _resolve_line_mapping_options(args)
+    if isinstance(lm_opts, int):
+        return lm_opts
+    moved_lines, threshold, generated_files, generated_patterns, binary_files = lm_opts
+
+    loaded = _load_diff_and_envelope(
+        args.diff_path,
+        args.envelope_path,
+        include_lines=(moved_lines != DEFAULT_MOVED_LINES),
+    )
     if isinstance(loaded, int):
         return loaded
     parsed_diff, validated_envelope = loaded
@@ -167,6 +302,11 @@ def _cmd_attribute(args: argparse.Namespace) -> int:
             parsed_diff,
             validated_envelope,
             mode=args.mode,
+            moved_lines=moved_lines,
+            moved_similarity_threshold=threshold,
+            generated_files=generated_files,
+            generated_patterns=generated_patterns,
+            binary_files=binary_files,
         )
     except AttributionError as exc:
         print(f"error: attribution failed: {exc}", file=sys.stderr)
@@ -186,6 +326,11 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         )
         return EXIT_USAGE_ERROR
 
+    lm_opts = _resolve_line_mapping_options(args)
+    if isinstance(lm_opts, int):
+        return lm_opts
+    moved_lines, threshold, generated_files, generated_patterns, binary_files = lm_opts
+
     loaded_policy = None
     if args.policy_path is not None:
         if args.fail_on is not None or args.mode is not None:
@@ -196,10 +341,12 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             return EXIT_USAGE_ERROR
         try:
             if args.policy_path == "-":
-                if hasattr(sys.stdin, "buffer"):
-                    raw_policy = sys.stdin.buffer.read(MAX_POLICY_BYTES + 1)
-                else:
-                    raw_policy = sys.stdin.read(MAX_POLICY_BYTES + 1).encode("utf-8")
+                raw_policy = safe_read_stdin_bytes(
+                    sys.stdin,
+                    max_bytes=MAX_POLICY_BYTES,
+                    label="Policy",
+                    error_cls=PolicyError,
+                )
                 loaded_policy = load_policy_bytes(raw_policy)
             else:
                 loaded_policy = load_policy_file(args.policy_path)
@@ -216,6 +363,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         args.diff_path,
         args.envelope_path,
         missing_file_exit=EXIT_INPUT_ERROR,
+        include_lines=(moved_lines != DEFAULT_MOVED_LINES),
     )
     if isinstance(loaded, int):
         return loaded
@@ -227,6 +375,11 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             fail_on=fail_on,
             mode=mode,
             policy=loaded_policy,
+            moved_lines=moved_lines,
+            moved_similarity_threshold=threshold,
+            generated_files=generated_files,
+            generated_patterns=generated_patterns,
+            binary_files=binary_files,
         )
     except GateError as exc:
         print(f"error: gate configuration error: {exc}", file=sys.stderr)
@@ -303,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MODE,
         help=f"Attribution filter mode (default: {DEFAULT_MODE}).",
     )
+    _add_line_mapping_args(attr_parser)
     attr_parser.set_defaults(handler=_cmd_attribute)
 
     gate_parser = subparsers.add_parser(
@@ -347,6 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output path for canonical JSON report (defaults to stdout; '-' for stdout).",
     )
+    _add_line_mapping_args(gate_parser)
     gate_parser.set_defaults(handler=_cmd_gate)
     return parser
 

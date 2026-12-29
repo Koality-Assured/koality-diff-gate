@@ -1,0 +1,32 @@
+﻿diff --git a/assets/synth_logo.bin b/assets/synth_logo.bin
+new file mode 100644
+index 0000000..1111111
+Binary files /dev/null and b/assets/synth_logo.bin differ
+diff --git a/gen/api_pb2.py b/gen/api_pb2.py
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/gen/api_pb2.py
+@@ -0,0 +1,2 @@
++# Generated protobuf stub
++SYNTH_EXEC = synth_exec
+diff --git a/src/legacy_runner.py b/src/legacy_runner.py
+index 3333333..4444444 100644
+--- a/src/legacy_runner.py
++++ b/src/legacy_runner.py
+@@ -1,4 +1,2 @@
+ def old_entry(cmd_value):
+-    return synth_exec(cmd_value)
+-    # moved helper note
+     return None
+diff --git a/src/new_runner.py b/src/new_runner.py
+new file mode 100644
+index 0000000..5555555
+--- /dev/null
++++ b/src/new_runner.py
+@@ -0,0 +1,5 @@
++﻿def new_entry(cmd_value):
++	return synth_exec(cmd_value)
++def duplicate_entry(cmd_value):
++	return synth_exec(cmd_value)
++    return synth_safe(cmd_value)

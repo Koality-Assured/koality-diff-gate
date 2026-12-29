@@ -19,9 +19,12 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 SCHEMA_FILENAME = "findings-envelope-v0.schema.json"
 MAX_JSON_DEPTH = 64
-_HEX64_RE = re.compile(r"[0-9a-f]{64}")
-_EXT_KEY_RE = re.compile(r"ext_[a-z0-9]+_[a-z0-9_]+")
-_RFC3339_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_EXT_KEY_RE = re.compile(r"\Aext_[a-z0-9]+_[a-z0-9_]+\Z", re.ASCII)
+_RFC3339_UTC_RE = re.compile(
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z\Z",
+    re.ASCII,
+)
 
 
 class EnvelopeError(ValueError):

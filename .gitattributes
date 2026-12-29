@@ -7,3 +7,4 @@
 *.md text eol=lf
 *.diff text eol=lf
 *.patch text eol=lf
+tests/fixtures/s5/python_moved_bom_crlf.diff -text

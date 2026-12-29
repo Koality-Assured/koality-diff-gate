@@ -1,0 +1,15 @@
+diff --git a/src/service.py b/src/service.py
+index 1111111..2222222 100644
+--- a/src/service.py
++++ b/src/service.py
+@@ -1,6 +1,9 @@
+ def fetch_record(store: dict[str, str], key: str) -> str:
+     raw = store.get(key, "")
+     return raw.strip()
+ 
+ def render_label(prefix: str, label: str) -> str:
+-    return f"{prefix}:{label}"
++    normalized = label.strip().lower()
++    if not normalized:
++        return prefix
++    return f"{prefix}:{normalized}"
